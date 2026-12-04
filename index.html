@@ -1693,4 +1693,708 @@ function updateTutorial() {
   }
 }
 
+// ---------------------------------------------------------------------
+// Particles & floating messages
+// ---------------------------------------------------------------------
+/**
+ * Add a particle. `scroll` particles are stuck to the road surface and
+ * move down the screen with the car's speed (skid marks, smoke).
+ */
+function addParticle(p) {
+  if (game.particles.length > 600) game.particles.shift();
+  game.particles.push(Object.assign({ vx: 0, vy: 0, size: 3, scroll: 1, layer: 'air', rot: 0, vr: 0 }, p, { max: p.life }));
+}
+
+function burst(x, y, count, colors, power, layer) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = power * (0.3 + Math.random() * 0.7);
+    addParticle({
+      type: 'debris', x, y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 0.5 + Math.random() * 0.6,
+      size: 2 + Math.random() * 4,
+      color: colors[i % colors.length],
+      vr: (Math.random() - 0.5) * 20,
+      scroll: 0.5, layer
+    });
+  }
+}
+
+/** Floating text. Small messages stack so simultaneous feedback stays readable. */
+function pushMessage(text, color, x = game.car.x, y = CFG.PLAYER_Y - 70, big = false, life) {
+  if (!big) {
+    const recent = game.messages.filter(m => !m.big && m.t < 0.5).length;
+    y -= (recent % 3) * 32;
+  }
+  game.messages.push({ text, color, x, y, t: 0, life: life || (big ? 1.0 : 0.9), big });
+}
+
+/** Rotate a car-local point into screen space (for wheel/exhaust emitters). */
+function carPoint(lx, ly) {
+  const c = Math.cos(game.car.angle), s = Math.sin(game.car.angle);
+  return { x: game.car.x + lx * c - ly * s, y: CFG.PLAYER_Y + lx * s + ly * c };
+}
+
+const isParticleAlive = p => p.life > 0 && p.y < H + 60;
+const isMessageAlive = m => m.t < m.life;
+
+function updateParticles(dt) {
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += (p.vy + game.speed * p.scroll) * dt;
+    if (!p.confetti) {
+      p.vx *= Math.exp(-3 * dt);
+      p.vy *= Math.exp(-3 * dt);
+    } else {
+      p.vx = Math.sin(game.clock * 3 + p.rot) * 40;   // gentle sway
+    }
+    p.rot += p.vr * dt;
+    if (p.type === 'smoke') p.size += 26 * dt;
+  }
+  compactInPlace(game.particles, isParticleAlive);
+
+  for (const m of game.messages) m.t += dt;
+  compactInPlace(game.messages, isMessageAlive);
+}
+
+/** Spawn drift smoke, skid marks and wall sparks at a fixed rate. */
+function emitCarEffects(dt) {
+  game.fxTimer += dt;
+  if (game.fxTimer < 1 / 60) return;
+  game.fxTimer = 0;
+  const car = game.car;
+
+  if (car.drifting && game.state === STATE.PLAYING) {
+    // Tyre squeal while sliding (short bursts, stops as soon as the drift ends).
+    game.fx.screech -= 1 / 60;
+    if (game.fx.screech <= 0) { sfx('screech'); game.fx.screech = 0.11; }
+  }
+  if (car.drifting) {
+    const carving = !!game.driftAssist;
+    if (carving && Math.random() < 0.5) {
+      const w = carPoint((Math.random() < 0.5 ? -1 : 1) * 15, 24);
+      addParticle({
+        type: 'spark', x: w.x, y: w.y, vx: (Math.random() - 0.5) * 120, vy: 60 + Math.random() * 80,
+        life: 0.4, size: 2, color: Math.random() < 0.5 ? COLORS.purple : COLORS.cyan, scroll: 0.7
+      });
+    }
+    for (const side of [-1, 1]) {
+      const w = carPoint(side * 13, 22);
+      addParticle({
+        type: 'skid', x: w.x, y: w.y, life: 1.6, size: 5,
+        color: carving ? 'rgba(177,76,255,0.55)' : 'rgba(8,8,20,0.75)', layer: 'ground'
+      });
+      addParticle({
+        type: 'smoke', x: w.x, y: w.y + 6,
+        vx: (Math.random() - 0.5) * 60 - car.vx * 0.2, vy: 30 + Math.random() * 40,
+        life: 0.6, size: 6, color: 'rgba(200,170,255,0.35)', scroll: 0.6, layer: 'ground'
+      });
+    }
+  }
+
+  if (car.scraping && game.speed > 40) {
+    const side = car.x < roadCenter(game.dist) ? -1 : 1;
+    for (let i = 0; i < 3; i++) {
+      addParticle({
+        type: 'spark', x: car.x + side * CFG.CAR_HW, y: CFG.PLAYER_Y + (Math.random() - 0.5) * 40,
+        vx: side * (80 + Math.random() * 160), vy: (Math.random() - 0.5) * 120,
+        life: 0.35, size: 2, color: Math.random() < 0.5 ? COLORS.orange : '#ffe28a', scroll: 0.8
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------
+/** Top-level update; dispatches on the current state. */
+function update(dt) {
+  game.clock += dt;
+  game.shake = Math.max(0, game.shake - dt);
+
+  switch (game.state) {
+    case STATE.TITLE:
+    case STATE.LEVEL_SELECT:
+      updateTitle(dt);
+      break;
+    case STATE.PLAYING:
+      updatePlaying(dt);
+      break;
+    case STATE.PAUSED:
+      return; // world and song clock fully frozen
+    case STATE.WIN:
+    case STATE.LOSE:
+      updateAftermath(dt);
+      break;
+  }
+
+  game.beatFlash *= Math.exp(-6 * dt);
+  if (game.score > game.displayScore + 0.5 && game.score - game.displayScore > 20 && game.clock - game.scoreBump > 0.2) game.scoreBump = game.clock;
+  // HUD score counts up quickly (eased, with a minimum rate) and lands exactly on the real score.
+  const scoreGap = game.score - game.displayScore;
+  if (scoreGap <= 0) game.displayScore = game.score;
+  else game.displayScore = Math.min(game.score, game.displayScore + Math.max(scoreGap * (1 - Math.exp(-10 * dt)), 400 * dt));
+  game.car.wheelPhase += game.speed * dt * 0.25;
+  game.car.steerVis = lerp(game.car.steerVis, game.state === STATE.PLAYING ? game.car.steer : 0, 1 - Math.exp(-12 * dt));
+  for (const o of game.obstacles) if (o.hit) o.hitT += dt;
+  updateParticles(dt);
+}
+
+/** Attract mode behind the title screen: the car auto-drives the track. */
+function updateTitle(dt) {
+  game.speed = 280;
+  game.dist += game.speed * dt;
+  if (game.dist > CFG.TRACK_LENGTH - 2000) game.dist = 0;
+  const target = roadCenter(game.dist + 80);
+  const prev = game.car.x;
+  game.car.x = lerp(game.car.x, target, 1 - Math.exp(-3 * dt));
+  game.car.angle = lerp(game.car.angle, clamp((game.car.x - prev) / Math.max(dt, 1e-3) / 900, -0.4, 0.4), 1 - Math.exp(-8 * dt));
+  // Silent visual pulse at the configured tempo.
+  const I = beatInterval();
+  if (Math.floor(game.clock / I) !== Math.floor((game.clock - dt) / I)) game.beatFlash = 1;
+}
+
+/** Core loop while racing: rhythm clock, judging, physics, collisions. */
+function updatePlaying(dt) {
+  const car = game.car;
+  const I = beatInterval();
+
+  // --- Rhythm clock (advances by frame delta only while PLAYING) ---
+  const prevSong = game.songTime;
+  game.songTime += dt;
+  for (let k = Math.floor(prevSong / I) + 1; k <= Math.floor(game.songTime / I); k++) onBeat(k);
+  game.time = Math.max(0, game.songTime);
+  scheduleAudio();
+
+  const input = readInput();
+  car.steer = input.steer;
+  car.braking = input.brake;
+  processQueuedInputs(input);
+  resolvePendingDrift(input);
+  updateTutorial();
+
+  if (game.songTime < 0) return; // countdown: the car waits on the grid
+
+  // Timed levels: lose when the clock runs out.
+  if (CFG.TIME_LIMIT != null && game.time >= CFG.TIME_LIMIT) {
+    game.time = CFG.TIME_LIMIT;
+    pushMessage('TIME UP!', COLORS.pink, W / 2, H / 2 - 60, true, 1.2);
+    loseRace('time');
+    return;
+  }
+
+  checkMissedBeats();
+  checkMissedCorners();
+
+  // --- Forward speed: gained only from on-beat taps, slowly decays ---
+  // With the energy tank empty the engine is off and the car coasts down fast.
+  const engineOff = energyEnabled() && game.energy <= 0;
+  game.speed -= CFG.COAST * (engineOff ? CFG.ENGINE_OFF_COAST : 1) * dt;
+  if (input.brake) game.speed -= CFG.BRAKE * dt;
+  if (input.throttle && !input.brake && !engineOff) {
+    game.speed += CFG.THROTTLE_ACCEL * dt;
+    if (energyEnabled()) {
+      throttleEnergyTime += dt;
+      if (throttleEnergyTime >= 1) {
+        const wholeSeconds = Math.floor(throttleEnergyTime);
+        spendEnergy(CFG.THROTTLE_ENERGY_PER_SECOND * wholeSeconds);
+        throttleEnergyTime -= wholeSeconds;
+      }
+    }
+  }
+
+  const wasDrifting = car.drifting;
+  car.drifting = input.drift && game.driftLatch && game.speed > 120;
+  if (car.drifting && !wasDrifting && !car.driftDir) {
+    car.driftDir = Math.sign(input.steer) || Math.sign(car.vx) || 1;
+  }
+  if (!car.drifting) car.driftDir = 0;
+
+  // A well-timed drift carves the corner while Space is held.
+  const assist = game.driftAssist;
+  const assisting = assist && car.drifting && car.driftDir === assist.dir && game.dist < assist.d + assist.len + 80;
+  if (!assisting) game.driftAssist = null;
+  if (car.drifting && !assisting) game.speed -= CFG.DRIFT_DRAG * dt;
+  game.speed = clamp(game.speed, CFG.MIN_SPEED, CFG.MAX_SPEED);
+
+  // --- Lateral (steering) movement ---
+  const speedFactor = 0.3 + 0.7 * Math.min(1, game.speed / (CFG.MAX_SPEED * 0.55));
+  let steer = input.steer;
+  // Drift direction is locked: counter-steering only partly works, so the
+  // car cannot snap to the other direction instantly.
+  if (car.drifting && steer !== 0 && Math.sign(steer) !== car.driftDir) steer *= CFG.COUNTER_STEER;
+  const steerAccel = (car.drifting ? CFG.STEER_ACCEL_DRIFT : CFG.STEER_ACCEL) * speedFactor;
+  car.vx += steer * steerAccel * dt;
+  const grip = (car.drifting ? CFG.GRIP_DRIFT : CFG.GRIP) * (1 - 0.6 * game.instability);
+  car.vx *= Math.exp(-grip * dt);
+  if (game.instability > 0) car.vx += Math.sin(game.clock * 11) * game.instability * 900 * dt;
+  if (assisting) {
+    const target = roadSlope(game.dist) * game.speed + steer * 120;
+    car.vx = lerp(car.vx, target, 1 - Math.exp(-6 * dt));
+  }
+  const maxLat = (car.drifting ? CFG.MAX_LAT_DRIFT : CFG.MAX_LAT) * speedFactor * (assisting ? 1.3 : 1);
+  car.vx = clamp(car.vx, -maxLat, maxLat);
+  car.x += car.vx * dt;
+
+  // --- Keep the car on the track (walls at the road edges) ---
+  const relVx = car.vx - roadSlope(game.dist) * game.speed;
+  constrainCarToRoad();
+  if (car.scraping) {
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.WALL_DRAG * dt);
+    if (Math.abs(relVx) > CFG.WALL_IMPACT_SPEED && game.wallCooldown <= 0) wallImpact();
+  }
+
+  // --- Visual body angle (eased, never instant) ---
+  const steerTilt = (car.vx / CFG.MAX_LAT_DRIFT) * 0.45;
+  const driftTilt = car.drifting ? car.driftDir * 0.38 : 0;
+  const wobble = game.instability * 0.25 * Math.sin(game.clock * 13);
+  car.angle = lerp(car.angle, steerTilt + driftTilt + wobble, 1 - Math.exp(-8 * dt));
+
+  // --- Advance along the track ---
+  game.dist += game.speed * dt;
+
+  game.instability = Math.max(0, game.instability - CFG.INSTABILITY_DECAY * dt);
+  game.invuln = Math.max(0, game.invuln - dt);
+  game.wallCooldown = Math.max(0, game.wallCooldown - dt);
+  car.boost = Math.max(0, car.boost - dt);
+  emitCarEffects(dt);
+
+  checkObstacleCollisions();
+  if (game.state !== STATE.PLAYING) return;
+
+  checkCheckpoints();
+  checkSwitchesAndGates();
+  if (game.dist >= CFG.TRACK_LENGTH && game.switches.every(sw => sw.active)) {
+    winRace();
+    return;
+  }
+
+  // Out of energy and stalled before the finish line.
+  if (engineOff && game.speed < CFG.STALL_SPEED) {
+    pushMessage('OUT OF ENERGY', COLORS.pink, W / 2, H / 2 - 60, true, 1.4);
+    loseRace('energy');
+  }
+}
+
+/** After WIN/LOSE the car coasts to a stop while the overlay is shown. */
+function updateAftermath(dt) {
+  const car = game.car;
+  game.speed *= Math.exp(-(game.state === STATE.WIN ? 1.2 : 4) * dt);
+  game.dist += game.speed * dt;
+  car.vx *= Math.exp(-5 * dt);
+  car.x += car.vx * dt;
+  car.drifting = false;
+  car.boost = 0;
+  constrainCarToRoad();
+  car.scraping = false;
+  car.angle = lerp(car.angle, 0, 1 - Math.exp(-4 * dt));
+
+  const since = game.clock - game.stateChangedAt;
+  if (game.state === STATE.WIN && game.clock < game.confettiUntil && Math.random() < 0.6) {
+    // Victory confetti for a few seconds, then it stops by itself.
+    addParticle({
+      type: 'debris', x: Math.random() * W, y: -10, vx: (Math.random() - 0.5) * 60, vy: 140 + Math.random() * 120,
+      life: 3, size: 4 + Math.random() * 4, scroll: 0, vr: (Math.random() - 0.5) * 12, layer: 'air',
+      color: [COLORS.cyan, COLORS.gold, COLORS.purple, COLORS.pink, COLORS.white][Math.floor(Math.random() * 5)],
+      confetti: true
+    });
+  } else if (game.state === STATE.LOSE && since < 2 && Math.random() < 0.4) {
+    // A little smoke from the beaten-up car, for two seconds only.
+    addParticle({
+      type: 'smoke', x: car.x + (Math.random() - 0.5) * 16, y: CFG.PLAYER_Y + 10,
+      vx: (Math.random() - 0.5) * 20, vy: -30 - Math.random() * 30, life: 1.2, size: 6,
+      color: 'rgba(90,90,110,0.5)', scroll: 0, layer: 'air'
+    });
+  }
+}
+
+/** Clamp the car between the road walls at its current row. */
+function constrainCarToRoad() {
+  const car = game.car;
+  const cx = roadCenter(game.dist);
+  const minX = cx - CFG.ROAD_HALF + CFG.CAR_HW + 2;
+  const maxX = cx + CFG.ROAD_HALF - CFG.CAR_HW - 2;
+  car.scraping = false;
+  if (car.x < minX) {
+    car.x = minX;
+    if (car.vx < 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  } else if (car.x > maxX) {
+    car.x = maxX;
+    if (car.vx > 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  }
+}
+
+/** Slamming into a wall: speed loss and combo break (no hull damage). */
+function wallImpact() {
+  game.wallCooldown = 0.8;
+  game.collisionsSinceCheckpoint += 1; // spoils the clean-checkpoint bonus
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed * 0.85);
+  game.shake = Math.max(game.shake, 0.2);
+  breakCombo('WALL HIT');
+  pushMessage('WALL!', COLORS.orange);
+  sfx('wall');
+}
+
+/** AABB test between the car and nearby obstacles. */
+function checkObstacleCollisions() {
+  const car = game.car;
+  for (const o of game.obstacles) {
+    if (o.hit) continue;
+    const dy = o.d - game.dist;
+    if (dy < -60 || dy > 60) continue;
+    const ox = roadCenter(o.d) + o.u * CFG.ROAD_HALF;
+    const oy = CFG.PLAYER_Y - dy;
+    const s = OBSTACLE_SIZE[o.type];
+    if (Math.abs(ox - car.x) < s.hw + CFG.CAR_HW - 3 && Math.abs(oy - CFG.PLAYER_Y) < s.hh + CFG.CAR_HH - 4) {
+      o.hit = true;
+      o.flyDir = ox < car.x ? -1 : 1;
+      burst(ox, oy, 14, [COLORS.orange, COLORS.white, COLORS.hotOrange], 260, 'air');
+      if (game.invuln <= 0) {
+        crash(o.flyDir);
+        if (game.state !== STATE.PLAYING) return;
+      }
+    }
+  }
+}
+
+/** Obstacle crash: speed loss, combo break; LOSE once the collision limit is exceeded. */
+function crash(dir) {
+  game.crashes += 1;
+  game.collisionsSinceCheckpoint += 1;
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed * 0.5);
+  game.car.vx -= dir * 180;
+  game.invuln = CFG.INVULN_TIME;
+  game.shake = 0.45;
+  game.score = Math.max(0, game.score - CFG.CRASH_PENALTY);
+  breakCombo('CRASH');
+  pushMessage(`CRASH! -${CFG.CRASH_PENALTY}`, COLORS.pink);
+  sfx('crash');
+  if (game.crashes > CFG.COLLISION_LIMIT) loseRace('crash');
+}
+
+// ---------------------------------------------------------------------
+// Rendering — world
+// ---------------------------------------------------------------------
+/** Dark-blue ground with a scrolling neon grid. */
+/** Parallax layers are fixed shapes: build them once instead of every frame. */
+const STARS = Array.from({ length: 70 }, (_, i) => ({
+  x: hash01(i * 3.1) * W,
+  y0: hash01(i * 7.7) * (H + 40),
+  r: 0.8 + hash01(i * 5.3) * 1.6,
+  speed: 0.8 + hash01(i) * 2,
+  phase: i
+}));
+const CITY = Array.from({ length: 26 }, (_, i) => {
+  const side = i % 2 ? 1 : -1;
+  const b = {
+    x: side < 0 ? hash01(i * 2.3) * 200 - 40 : W - 160 + hash01(i * 2.3) * 200,
+    y0: hash01(i * 9.1) * (H + 260),
+    w: 40 + hash01(i * 6.7) * 50,
+    h: 60 + hash01(i * 4.1) * 120,
+    windows: []          // flat [x, y, x, y, ...] offsets of lit windows
+  };
+  for (let wy = 8; wy < b.h - 6; wy += 14) {
+    for (let wx = 6; wx < b.w - 6; wx += 12) {
+      if (hash01(i * 13 + wx * 0.7 + wy * 0.3) > 0.62) b.windows.push(wx, wy);
+    }
+  }
+  return b;
+});
+
+function drawBackground() {
+  const th = theme();
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, th.bgTop);
+  g.addColorStop(1, th.bgBottom);
+  ctx.fillStyle = g;
+  ctx.fillRect(-30, -30, W + 60, H + 60);
+
+  // Parallax layer 1 (slowest): twinkling star dust.
+  ctx.save();
+  ctx.fillStyle = `rgb(${th.stars})`;
+  for (const st of STARS) {
+    const y = ((st.y0 + game.dist * 0.12) % (H + 40)) - 20;
+    ctx.globalAlpha = 0.15 + 0.35 * (0.35 + 0.65 * Math.abs(Math.sin(game.clock * st.speed + st.phase)));
+    ctx.fillRect(st.x, y, st.r, st.r);
+  }
+  // Parallax layer 2: distant city blocks with lit windows, moving at 0.4x.
+  const windowAlpha = 0.5 + 0.3 * game.beatFlash;
+  for (const b of CITY) {
+    const y = ((b.y0 + game.dist * 0.4) % (H + 260)) - 200;
+    if (y > H || y + b.h < 0) continue;
+    ctx.fillStyle = th.city;
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(b.x, y, b.w, b.h);
+    ctx.globalAlpha = windowAlpha;
+    ctx.fillStyle = `rgb(${th.cityLight})`;
+    for (let k = 0; k < b.windows.length; k += 2) ctx.fillRect(b.x + b.windows[k], y + b.windows[k + 1], 3, 4);
+  }
+  ctx.restore();
+
+  // Ground grid (moves with the road, so it reads as nearest).
+  ctx.strokeStyle = `rgba(${th.grid},${0.12 + 0.12 * game.beatFlash})`;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 64) {
+    ctx.moveTo(x + 0.5, -30);
+    ctx.lineTo(x + 0.5, H + 30);
+  }
+  const GRID = 64;
+  const dMin = game.dist - (H - CFG.PLAYER_Y) - GRID;
+  const dMax = game.dist + CFG.PLAYER_Y + GRID;
+  for (let n = Math.floor(dMin / GRID); n <= Math.ceil(dMax / GRID); n++) {
+    const y = Math.round(worldToScreenY(n * GRID)) + 0.5;
+    ctx.moveTo(-30, y);
+    ctx.lineTo(W + 30, y);
+  }
+  ctx.stroke();
+}
+
+/**
+ * Draw the curved road as thin horizontal strips. Each strip samples the
+ * road centre at its own world distance, which produces smooth curves and
+ * makes markings scroll as the car moves forward.
+ */
+function drawRoad() {
+  const th = theme();
+  const speedGlow = clamp(game.speed / CFG.MAX_SPEED, 0, 1);
+  const STEP = 3;
+  const half = CFG.ROAD_HALF;
+  const R = CFG.RUMBLE;
+  const leftEdge = [];
+  const rightEdge = [];
+
+  for (let y = -STEP * 2; y <= H + STEP * 2; y += STEP) {
+    const d = game.dist + (CFG.PLAYER_Y - y);
+    const cx = roadCenter(d);
+
+    ctx.fillStyle = (Math.floor(d / 80) & 1) ? th.road : th.roadAlt;
+    ctx.fillRect(cx - half, y, half * 2, STEP + 1);
+
+    ctx.fillStyle = (Math.floor(d / 36) & 1) ? th.rumbleA : th.rumbleB;
+    ctx.fillRect(cx - half - R, y, R, STEP + 1);
+    ctx.fillRect(cx + half, y, R, STEP + 1);
+
+    // Centre dashes stretch slightly with speed (motion-blur feel).
+    if ((Math.floor(d / 60) & 1) === 0 || (d % 60 + 60) % 60 < 18 * speedGlow) {
+      ctx.fillStyle = 'rgba(244,247,255,0.85)';
+      ctx.fillRect(cx - 3, y, 6, STEP + 1);
+    }
+    if (Math.floor(d / 45) % 3 === 0) {
+      ctx.fillStyle = `rgba(${th.lane},${0.3 + 0.25 * speedGlow})`;
+      ctx.fillRect(cx - half / 2 - 2, y, 4, STEP + 1);
+      ctx.fillRect(cx + half / 2 - 2, y, 4, STEP + 1);
+    }
+
+    leftEdge.push(cx - half - R, y);
+    rightEdge.push(cx + half + R, y);
+  }
+
+  // Neon road boundaries pulse with the beat.
+  ctx.save();
+  ctx.strokeStyle = game.beatAccent && game.beatFlash > 0.3 ? th.accent : th.edge;
+  ctx.shadowColor = ctx.strokeStyle;
+  for (const pass of [0, 1]) {
+    // Pass 0: wide soft glow. Pass 1: bright core line.
+    ctx.lineWidth = pass ? 2.5 + 1.5 * game.beatFlash : 10 + 4 * game.beatFlash;
+    ctx.globalAlpha = pass ? 1 : 0.22;
+    ctx.shadowBlur = pass ? 10 + 14 * game.beatFlash : 0;
+    for (const pts of [leftEdge, rightEdge]) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0], pts[1]);
+      for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/** Drift zones painted on the road: tinted area, chevrons and a banner. */
+function drawCornerMarkers() {
+  const half = CFG.ROAD_HALF;
+  for (const c of game.corners) {
+    const zs = c.d - CFG.DRIFT_ZONE_BEFORE;
+    const ze = c.d + CFG.DRIFT_ZONE_AFTER;
+    if (worldToScreenY(ze) > H + 40 || worldToScreenY(zs) < -80) continue;
+
+    let color = COLORS.orange;
+    if (c.result === 'perfect' || c.result === 'good') color = COLORS.purple;
+    else if (c.result === 'miss') color = 'rgba(255,62,165,0.6)';
+
+    ctx.fillStyle = c.result ? 'rgba(177,76,255,0.08)' : 'rgba(255,138,0,0.10)';
+    for (let d = Math.max(zs, Math.floor(visibleDMin(8) / 4) * 4); d < Math.min(ze, visibleDMax(8)); d += 4) {
+      const y = worldToScreenY(d);
+      if (y < -4 || y > H + 4) continue;
+      const cx = roadCenter(d);
+      ctx.fillRect(cx - half, y, half * 2, 5);
+    }
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 8 + 10 * game.beatFlash;
+    for (let d = zs + 30; d < ze; d += 70) {
+      const y = worldToScreenY(d);
+      if (y < -20 || y > H + 20) continue;
+      const cx = roadCenter(d);
+      for (const ox of [-45, 0, 45]) {
+        ctx.beginPath();
+        ctx.moveTo(cx + ox - c.dir * 10, y - 14);
+        ctx.lineTo(cx + ox + c.dir * 10, y);
+        ctx.lineTo(cx + ox - c.dir * 10, y + 14);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Banner at the start of the drift zone.
+    const by = worldToScreenY(zs);
+    if (by > -40 && by < H + 40) {
+      const cx = roadCenter(zs);
+      ctx.save();
+      ctx.fillStyle = 'rgba(5,7,26,0.85)';
+      roundRectPath(ctx, cx - 90, by - 14, 180, 28, 6);
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(c.dir < 0 ? '◀  DRIFT LEFT' : 'DRIFT RIGHT  ▶', cx, by + 1);
+      ctx.restore();
+    }
+  }
+}
+
+/** Checkered start / finish line with a neon banner. */
+function drawTrackLine(d, label, color) {
+  const y = worldToScreenY(d);
+  if (y < -60 || y > H + 40) return;
+  const cx = roadCenter(d);
+  const half = CFG.ROAD_HALF;
+  const SQ = 17;
+  for (let row = 0; row < 2; row++) {
+    for (let i = 0; i < (half * 2) / SQ; i++) {
+      ctx.fillStyle = (i + row) % 2 ? '#111' : COLORS.white;
+      ctx.fillRect(cx - half + i * SQ, y - SQ * 2 + row * SQ, SQ, SQ);
+    }
+  }
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,7,26,0.85)';
+  roundRectPath(ctx, cx - 80, y - SQ * 2 - 36, 160, 28, 6);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, cx, y - SQ * 2 - 22);
+  ctx.restore();
+}
+
+/** Checkpoint gates: neon posts, a dashed line across the road and a label. */
+function drawCheckpoints() {
+  const half = CFG.ROAD_HALF + CFG.RUMBLE;
+  for (const cp of game.checkpoints) {
+    const y = worldToScreenY(cp.d);
+    if (y < -60 || y > H + 30) continue;
+    const cx = roadCenter(cp.d);
+    const color = !cp.passed ? COLORS.cyan : cp.clean ? '#7dffb0' : 'rgba(244,247,255,0.5)';
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 12 + 10 * game.beatFlash;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([18, 12]);
+    ctx.beginPath();
+    ctx.moveTo(cx - half, y);
+    ctx.lineTo(cx + half, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.arc(cx + side * (half + 10), y, 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(5,7,26,0.85)';
+    roundRectPath(ctx, cx - 75, y - 38, 150, 24, 6);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(cp.passed ? `CHECKPOINT ${cp.index} ✓` : `CHECKPOINT ${cp.index}`, cx, y - 26);
+    ctx.restore();
+  }
+}
+
+/** Pattern zones: a tinted band with ▲/⟲ marks and an entry banner. */
+function drawPatternZones() {
+  const half = CFG.ROAD_HALF;
+  for (const pt of game.patterns) {
+    if (worldToScreenY(pt.d1) > H + 40 || worldToScreenY(pt.d0) < -60) continue;
+    ctx.fillStyle = 'rgba(0,229,255,0.06)';
+    for (let d = Math.max(pt.d0, Math.floor(visibleDMin(8) / 4) * 4); d < Math.min(pt.d1, visibleDMax(8)); d += 4) {
+      const y = worldToScreenY(d);
+      if (y < -4 || y > H + 4) continue;
+      ctx.fillRect(roadCenter(d) - half, y, half * 2, 5);
+    }
+    ctx.save();
+    ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let i = 0;
+    for (let d = pt.d0 + 120; d < pt.d1; d += 240, i++) {
+      const y = worldToScreenY(d);
+      if (y < -20 || y > H + 20) continue;
+      const cx = roadCenter(d);
+      ctx.fillStyle = i % 2 ? 'rgba(177,76,255,0.55)' : 'rgba(0,229,255,0.55)';
+      ctx.fillText(i % 2 ? '⟲' : '▲', cx - half * 0.55, y);
+      ctx.fillText(i % 2 ? '⟲' : '▲', cx + half * 0.55, y);
+    }
+    ctx.restore();
+    for (const [d, label] of [[pt.d0, 'RHYTHM PATTERN  ▲ ⟲ ▲ ⟲'], [pt.d1, 'PATTERN END']]) {
+      const y = worldToScreenY(d);
+      if (y < -30 || y > H + 30) continue;
+      const cx = roadCenter(d);
+      ctx.save();
+      ctx.strokeStyle = COLORS.cyan;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.moveTo(cx - half, y); ctx.lineTo(cx + half, y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(5,7,26,0.85)';
+      roundRectPath(ctx, cx - 120, y - 13, 240, 26, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = COLORS.cyan;
+      ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, cx, y + 1);
+      ctx.restore();
+    }
+  }
+}
+
 
