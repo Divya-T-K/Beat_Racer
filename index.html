@@ -166,3 +166,439 @@ const CFG = {
   REST_BEATS: false,       // true: untapped beats outside patterns are not misses
   ENGINE_OFF_COAST: 12     // coast multiplier once energy is empty (engine off)
 };
+
+/** Snapshot of the defaults; each level is applied on top of this. */
+const BASE_CFG = Object.freeze({ ...CFG });
+
+/**
+ * Level definitions. `settings` override CFG; `layout` (optional) is a fixed,
+ * hand-built track in world px. Levels without a layout are generated from SEED.
+ *
+ * Level 1 units: 1 track unit = 16 world px, so 1000 units = 16000 px.
+ * Speed is shown on the HUD in km/h; max 180 km/h = 800 world px/s.
+ */
+const LEVELS = [
+  {
+    id: 1,
+    name: 'RHYTHM ROAD',
+    theme: 'synth',
+    tutorial: 'rhythmRoad',
+    settings: {
+      BPM: 100,
+      START_SPEED: 0,
+      MIN_SPEED: 0,
+      MAX_SPEED: 800,
+      SPEED_TO_KMH: 180 / 800,
+      PX_PER_UNIT: 16,
+      TRACK_LENGTH: 16000,      // 1000 units
+      TIME_LIMIT: 120,
+      COLLISION_LIMIT: 3,
+      RESOURCE_CAP: null,
+      // Forgiving rhythm and drift windows for beginners.
+      PERFECT_WINDOW: 0.120,
+      GOOD_WINDOW: 0.240,
+      COMBO_BREAK_MISSES: 3,
+      DRIFT_ZONE_BEFORE: 420,
+      DRIFT_ZONE_AFTER: 260,
+      DRIFT_STEER_GRACE: 0.25,
+      CORNER_WARNING: 2600,
+      SPEED_PERFECT: 80,
+      SPEED_GOOD: 55,
+      SPEED_MISS: 15,
+      COAST: 25,
+      BAD_DRIFT_SPEED_LOSS: 40,
+      BAD_DRIFT_INSTABILITY: 0.4,
+      WOBBLE: 0,
+      CHECKPOINT_BONUS: 500
+    },
+    layout: {
+      // Straight start, then three wide, clearly marked corners.
+      corners: [
+        { d: 4800, len: 1000, to: 150 },   // right
+        { d: 8800, len: 1100, to: -150 },  // left
+        { d: 12600, len: 1000, to: 100 }   // right
+      ],
+      checkpoints: [4000, 8000, 12000],    // 250, 500, 750 units
+      // Obstacles hug the road edges (|u| >= 0.78) on straights only,
+      // leaving the centre line clear all the way to the finish.
+      obstacles: [
+        { d: 2000, u: 0.8, type: 'cone' },
+        { d: 2700, u: -0.8, type: 'cone' },
+        { d: 3400, u: 0.78, type: 'barrier' },
+        { d: 6600, u: -0.8, type: 'cone' },
+        { d: 7300, u: 0.78, type: 'barrier' },
+        { d: 10400, u: 0.8, type: 'cone' },
+        { d: 11000, u: -0.78, type: 'barrier' },
+        { d: 14600, u: -0.8, type: 'cone' },
+        { d: 15200, u: 0.8, type: 'cone' }
+      ]
+    }
+  },
+  {
+    id: 2,
+    name: 'NEON SWITCH CIRCUIT',
+    theme: 'cyber',
+    tutorial: 'switchCircuit',
+    settings: {
+      BPM: 120,
+      START_SPEED: 0,
+      MIN_SPEED: 0,
+      MAX_SPEED: 889,            // 200 km/h
+      SPEED_TO_KMH: 180 / 800,   // same speedometer scale as Level 1
+      PX_PER_UNIT: 16,
+      TRACK_LENGTH: 24000,       // 1500 units
+      TIME_LIMIT: 100,
+      COLLISION_LIMIT: 2,
+      RESOURCE_CAP: 100,
+      // Tighter than Level 1 (0.12 / 0.24 s).
+      PERFECT_WINDOW: 0.080,
+      GOOD_WINDOW: 0.160,
+      COMBO_BREAK_MISSES: 2,
+      DRIFT_ZONE_BEFORE: 360,
+      DRIFT_ZONE_AFTER: 200,
+      DRIFT_STEER_GRACE: 0.15,
+      CORNER_WARNING: 2400,
+      // Bigger boosts so a careful player needs fewer (energy-costing) taps.
+      SPEED_PERFECT: 100,
+      SPEED_GOOD: 70,
+      SPEED_MISS: 20,
+      COAST: 25,
+      BAD_DRIFT_SPEED_LOSS: 70,
+      WOBBLE: 0,
+      // Saving energy means skipping beats: only pattern beats are mandatory.
+      REST_BEATS: true
+    },
+    layout: {
+      // Long straights between four sharp corners (340 px swings).
+      corners: [
+        { d: 2600, len: 700, to: 170 },    // right
+        { d: 8000, len: 650, to: -170 },   // left
+        { d: 12600, len: 700, to: 160 },   // right
+        { d: 17000, len: 650, to: -160 }   // left
+      ],
+      checkpoints: [],
+      // Switch pads: `side` is the lane of the correct pad (-1 left, 1 right);
+      // the other lane holds a decoy. Each switch opens the gate with the same index.
+      switches: [
+        { d: 4000, len: 560, side: -1, color: '#00e5ff', name: 'CYAN' },
+        { d: 10800, len: 560, side: 1, color: '#b14cff', name: 'PURPLE' },
+        { d: 18600, len: 560, side: -1, color: '#ff8a00', name: 'ORANGE' }
+      ],
+      gates: [5000, 11900, 19600],
+      // Alternating-beat sections: even beats = ACCELERATE, odd beats = DRIFT.
+      patterns: [
+        { d0: 5600, d1: 7600 },
+        { d0: 14200, d1: 16200 }
+      ],
+      // Obstacles give alternative lines (pass left or right) and never sit
+      // on switch pads, gates, pattern zones or corners.
+      obstacles: [
+        { d: 1200, u: 0, type: 'barrier' },          // pick a side
+        { d: 1900, u: -0.62, type: 'cone' },
+        { d: 1900, u: 0.62, type: 'cone' },          // thread the middle
+        { d: 9200, u: 0, type: 'cone' },             // split lanes: centre divider
+        { d: 9340, u: 0, type: 'cone' },
+        { d: 9480, u: 0, type: 'cone' },
+        { d: 9620, u: 0, type: 'cone' },
+        { d: 9760, u: 0, type: 'cone' },
+        { d: 13500, u: 0.5, type: 'barrier' },       // slalom
+        { d: 13900, u: -0.5, type: 'barrier' },
+        { d: 20800, u: 0, type: 'barrier' },
+        { d: 21700, u: -0.62, type: 'cone' },
+        { d: 21700, u: 0.62, type: 'cone' },
+        { d: 22700, u: 0, type: 'barrier' }
+      ]
+    }
+  }
+];
+
+/**
+ * Visual + musical identity for each level. Colours are used by the
+ * background, road and rumble strips; `music` drives the generated track.
+ */
+const THEMES = {
+  synth: {
+    name: 'SUNSET SYNTH',
+    bgTop: '#1a0b3a', bgBottom: '#0a0c2c',
+    grid: '177,76,255', stars: '255,190,255', city: '#2d1160', cityLight: '255,138,0',
+    road: '#1a1f4a', roadAlt: '#1e2556',
+    rumbleA: '#ff8a00', rumbleB: '#b14cff',
+    edge: '#00e5ff', accent: '#ff8a00', lane: '0,229,255',
+    music: { bass: [55, 55, 65.41, 49], arp: [440, 523, 659, 523, 440, 587, 698, 587], arpWave: 'triangle' }
+  },
+  cyber: {
+    name: 'CYBER GRID',
+    bgTop: '#02141f', bgBottom: '#050820',
+    grid: '0,229,255', stars: '140,255,255', city: '#06283a', cityLight: '255,62,165',
+    road: '#0e1832', roadAlt: '#111e3c',
+    rumbleA: '#ff3ea5', rumbleB: '#00e5ff',
+    edge: '#ff3ea5', accent: '#00e5ff', lane: '255,62,165',
+    music: { bass: [41.2, 41.2, 49, 55], arp: [330, 494, 659, 494, 370, 554, 740, 554], arpWave: 'square' }
+  }
+};
+
+function theme() {
+  return THEMES[currentLevel().theme] || THEMES.synth;
+}
+
+/** Load a level's settings into CFG (always starting from the defaults). */
+function applyLevel(index) {
+  Object.assign(CFG, BASE_CFG, LEVELS[index].settings);
+  game.levelIndex = index;
+}
+
+function currentLevel() {
+  return LEVELS[game.levelIndex];
+}
+
+const OBSTACLE_SIZE = {
+  cone: { hw: 12, hh: 12 },
+  barrier: { hw: 30, hh: 10 }
+};
+
+const HUD_HEIGHT = 58;
+
+/** Seconds per beat for the configured BPM. */
+function beatInterval() {
+  return 60 / CFG.BPM;
+}
+
+// ---------------------------------------------------------------------
+// Canvas setup (responsive, crisp on high-DPI screens)
+// ---------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let renderScale = 1;
+
+/** Fit the 960x600 logical canvas inside the window, keeping aspect ratio. */
+function resizeCanvas() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
+  const cssW = Math.max(1, Math.floor(W * scale));
+  const cssH = Math.max(1, Math.floor(H * scale));
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  // Crisp on high-DPI screens, but cap the backing store (~2560x1600) so
+  // very large/high-res displays stay smooth.
+  const maxPixels = 2560 * 1600;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(maxPixels / (cssW * cssH)));
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  renderScale = canvas.width / W;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ---------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Small deterministic PRNG so the track layout is identical on restart. */
+function mulberry32(seed) {
+  let a = seed;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Pseudo-random 0..1 from an integer (used for stable speed-line positions). */
+function hash01(i) {
+  const s = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+function roundRectPath(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+/**
+ * Remove items that fail `keep` without allocating a new array
+ * (used every frame for particles, messages and effects).
+ */
+function compactInPlace(arr, keep) {
+  let j = 0;
+  for (let i = 0; i < arr.length; i++) {
+    if (keep(arr[i])) arr[j++] = arr[i];
+  }
+  arr.length = j;
+  return arr;
+}
+
+/** World distances currently on screen (with a margin), for culling loops. */
+function visibleDMin(margin = 0) {
+  return game.dist - (H - CFG.PLAYER_Y) - margin;
+}
+function visibleDMax(margin = 0) {
+  return game.dist + CFG.PLAYER_Y + margin;
+}
+
+function formatTime(t) {
+  t = Math.max(0, t);
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  const cs = Math.floor((t * 100) % 100);
+  return `${m}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------
+// Track geometry
+// ---------------------------------------------------------------------
+/**
+ * Lateral offset of the road from screen centre at distance d.
+ * The road is mostly straight with marked corners: each corner smoothly
+ * moves the road from one side (c.from) to the other (c.to).
+ */
+function lateralOffset(d) {
+  const cs = game.corners;
+  if (!cs.length) return 0;
+  // Binary search for the last corner starting at or before d.
+  let lo = 0, hi = cs.length - 1, idx = -1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (cs[m].d <= d) { idx = m; lo = m + 1; } else hi = m - 1;
+  }
+  if (idx < 0) return cs[0].from;
+  const c = cs[idx];
+  if (d >= c.d + c.len) return c.to;
+  return lerp(c.from, c.to, smoothstep(c.d, c.d + c.len, d));
+}
+
+/** Screen X of the road centre at world distance d (corners + gentle wobble). */
+function roadCenter(d) {
+  const wobble = smoothstep(0, 900, d) * CFG.WOBBLE * Math.sin(d * 0.0023);
+  return W / 2 + lateralOffset(d) + wobble;
+}
+
+/** Sideways pixels the road moves per unit travelled (used by drift assist & walls). */
+function roadSlope(d) {
+  return (roadCenter(d + 5) - roadCenter(d - 5)) / 10;
+}
+
+/** Convert a world distance to a screen Y given the current camera distance. */
+function worldToScreenY(d) {
+  return CFG.PLAYER_Y - (d - game.dist);
+}
+
+// ---------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------
+const game = {
+  state: STATE.TITLE,
+  levelIndex: 0,
+  dist: 0,            // distance travelled (camera position)
+  speed: 0,
+  time: 0,            // elapsed race time (= max(0, songTime))
+  songTime: 0,        // rhythm clock in seconds; beat k happens at k * beatInterval()
+  score: 0,
+  crashes: 0,         // obstacle hits this race
+  checkpoints: [],    // { d, index, passed, clean }
+  switches: [],       // { d, len, side, color, name, index, gate, active, missed }
+  patterns: [],       // { d0, d1 } alternating ACCEL / DRIFT beat sections
+  energy: null,       // current energy, or null on levels without a resource cap
+  energyDelta: null,
+  energyEmptyWarned: false,
+  driftLatch: false,
+  collisionsSinceCheckpoint: 0,
+  loseReason: '',     // 'time' | 'crash'
+  tutorial: null,     // { index, startedAt } while a tutorial level runs
+  invuln: 0,
+  car: {
+    x: W / 2, vx: 0, angle: 0, drifting: false, driftDir: 0,
+    boost: 0, scraping: false, steer: 0,
+    wheelPhase: 0,      // tread animation offset (px)
+    steerVis: 0,        // smoothed steering for the front-wheel angle
+    braking: false
+  },
+  obstacles: [],
+  scenery: [],
+  corners: [],
+  particles: [],
+  messages: [],
+  shake: 0,
+  fxTimer: 0,
+  finishBonus: 0,
+  finalTime: 0,
+  clock: 0,           // always-running clock for UI animation
+
+  // Rhythm / scoring state
+  judged: new Map(),  // beat index -> 'perfect' | 'good' | 'miss'
+  nextJudgeBeat: 0,   // first beat not yet checked for a passive miss
+  combo: 0,
+  missStreak: 0,
+  lastJudge: null,    // { text, detail, color, t }
+  beatFlash: 0,       // 1 on a beat, decays — drives visual pulses
+  beatAccent: false,  // true when the last beat was a bar downbeat
+  pendingDrift: null, // drift press waiting for steering input
+  driftAssist: null,  // corner currently being carved by a good drift
+  instability: 0,     // 0..1, set by badly timed drifts
+  wallCooldown: 0,
+  stats: { perfect: 0, good: 0, miss: 0, drifts: 0, maxCombo: 0 },
+
+  // Presentation-only state (never affects gameplay rules).
+  fx: { flash: null, rings: [], miss: -9, laneShake: -9, comboBump: -9, comboPop: null, screech: 0 },
+  displayScore: 0,     // HUD score counts up toward the real score
+  scoreBump: -9,
+  stateChangedAt: 0,   // for screen transitions
+  prevState: 'TITLE',
+  confettiUntil: 0,
+  selectIndex: 0,      // highlighted card on the level select screen
+  results: {}          // best run per level this session: { score, time, maxCombo }
+};
+
+// ---------------------------------------------------------------------
+// Input state
+// ---------------------------------------------------------------------
+const keys = new Set();
+const mouse = { x: W / 2, y: H / 2, drift: false, active: false };
+
+/**
+ * Discrete rhythm actions (accelerate taps, drift presses) are queued with
+ * the exact song time they happened at, then judged once in the update.
+ */
+const inputQueue = [];
+let lastFrameNow = performance.now();
+let throttleEnergyTime = 0;
+
+const GAME_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD'
+]);
+const STEER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'KeyA', 'KeyD']);
+const ACCEL_KEYS = new Set(['ArrowUp', 'KeyW']);
+
+/** Merge keyboard and mouse into one control snapshot for this frame. */
+function readInput() {
+  const left = keys.has('ArrowLeft') || keys.has('KeyA');
+  const right = keys.has('ArrowRight') || keys.has('KeyD');
+  let steer = (right ? 1 : 0) - (left ? 1 : 0);
+
+  // Mouse steering: steer toward the pointer's X (only below the HUD bar).
+  // A small damping term on vx keeps the car from overshooting the pointer.
+  if (steer === 0 && mouse.active && mouse.y > HUD_HEIGHT + 6) {
+    const dx = mouse.x - game.car.x;
+    steer = Math.abs(dx) < 4 ? 0 : clamp((dx - game.car.vx * 0.12) / 70, -1, 1);
+  }
+
+  return {
+    steer,
+    throttle: keys.has('ArrowUp') || keys.has('KeyW'),
+    brake: keys.has('ArrowDown') || keys.has('KeyS'),
+    drift: keys.has('Space') || mouse.drift
+  };
+}
