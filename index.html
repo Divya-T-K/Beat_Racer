@@ -1410,4 +1410,287 @@ function cornerInSpan() {
     game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE && game.dist <= c.d + c.len) || null;
 }
 
+/** Handle a drift press (Space / right mouse). */
+function judgeDrift(t, steer) {
+  if (game.songTime < 0) { game.driftLatch = true; return; } // countdown: nothing to judge yet
+
+  // Every drift costs energy; with none left the car simply won't drift.
+  if (outOfEnergy('drift')) { game.driftLatch = false; return; }
+  spendEnergy(CFG.ENERGY_DRIFT_COST);
+  game.driftLatch = true;
+
+  const span = cornerInSpan();
+  if (span && span.judged) return; // re-gripping inside a corner that was already judged
+
+  if (!span && patternAt(game.dist)) {
+    judgePatternDrift(t, steer);
+    return;
+  }
+
+  const corner = cornerInDriftZone();
+  if (!corner) {
+    badDrift('BAD DRIFT', 'no corner here');
+    return;
+  }
+  if (steer === 0) {
+    // Give the player a moment to add steering for the drift direction.
+    game.pendingDrift = { t, corner, expires: game.songTime + CFG.DRIFT_STEER_GRACE };
+    corner.judged = true;
+    return;
+  }
+  finalizeDrift(t, corner, Math.sign(steer));
+}
+
+/** A drift flick on a pattern beat (no corner needed, direction is free). */
+function judgePatternDrift(t, steer) {
+  const { n, off } = nearestBeat(t);
+  const a = Math.abs(off);
+  game.car.driftDir = Math.sign(steer) || Math.sign(game.car.vx) || 1;
+  const prev = game.judged.get(n);
+  if (prev && prev !== 'empty' && prev !== 'rest') {
+    setJudge('MISS', COLORS.pink, 'extra drift');
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return;
+  }
+  if (patternActionForBeat(n) === 'A' && a <= CFG.GOOD_WINDOW) {
+    wrongPatternAction(n, 'A');
+    return;
+  }
+  if (a <= CFG.PERFECT_WINDOW) {
+    game.judged.set(n, 'perfect');
+    game.stats.patternHits++;
+    registerSuccess('PERFECT DRIFT', CFG.POINTS.DRIFT_PERFECT, 0, COLORS.purple, timingDetail(off), 'drift');
+    gainEnergy(CFG.ENERGY_PERFECT_DRIFT);
+  } else if (a <= CFG.GOOD_WINDOW) {
+    game.judged.set(n, 'good');
+    game.stats.patternHits++;
+    registerSuccess('GOOD DRIFT', CFG.POINTS.DRIFT_GOOD, 0, COLORS.purple, timingDetail(off), 'drift');
+  } else {
+    game.judged.set(n, 'miss');
+    registerMiss('MISS', timingDetail(off), true);
+    sfx('miss');
+  }
+}
+
+/** Resolve a drift once its direction is known. */
+function finalizeDrift(t, corner, dir) {
+  corner.judged = true;
+  game.pendingDrift = null;
+  game.car.driftDir = dir || game.car.driftDir || 1;
+  if (dir !== corner.dir) {
+    corner.result = 'miss';
+    badDrift('WRONG WAY', `steer ${corner.dir < 0 ? 'LEFT' : 'RIGHT'}`);
+    return;
+  }
+  const { off } = nearestBeat(t);
+  const a = Math.abs(off);
+  if (a <= CFG.PERFECT_WINDOW) {
+    corner.result = 'perfect';
+    game.driftAssist = corner;
+    game.stats.drifts++;
+    registerSuccess('PERFECT DRIFT', CFG.POINTS.DRIFT_PERFECT, 0, COLORS.purple, timingDetail(off), 'drift');
+    gainEnergy(CFG.ENERGY_PERFECT_DRIFT);
+  } else if (a <= CFG.GOOD_WINDOW) {
+    corner.result = 'good';
+    game.driftAssist = corner;
+    game.stats.drifts++;
+    registerSuccess('GOOD DRIFT', CFG.POINTS.DRIFT_GOOD, 0, COLORS.purple, timingDetail(off), 'drift');
+  } else {
+    corner.result = 'miss';
+    badDrift('OFF-BEAT DRIFT', timingDetail(off));
+  }
+}
+
+/** Wait (briefly) for steering after a drift press with no direction. */
+function resolvePendingDrift(input) {
+  const p = game.pendingDrift;
+  if (!p) return;
+  if (input.steer !== 0) finalizeDrift(p.t, p.corner, Math.sign(input.steer));
+  else if (game.songTime > p.expires) finalizeDrift(p.t, p.corner, 0);
+}
+
+/** Incorrect drift: lose speed, become unstable, count as a miss. */
+function badDrift(label, detail) {
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.BAD_DRIFT_SPEED_LOSS);
+  game.instability = Math.min(1, game.instability + CFG.BAD_DRIFT_INSTABILITY);
+  registerMiss(label, detail, true);
+  sfx('badDrift');
+}
+
+/** Process queued rhythm inputs in the order they happened. */
+function processQueuedInputs(input) {
+  if (inputQueue.length > 1) inputQueue.sort((a, b) => a.t - b.t);
+  for (const ev of inputQueue) {
+    if (ev.type === 'accel') judgeAccel(ev.t);
+    else if (ev.type === 'drift') judgeDrift(ev.t, input.steer);
+  }
+  inputQueue.length = 0;
+}
+
+/** Beats whose GOOD window has fully passed with no tap count as misses. */
+function checkMissedBeats() {
+  const I = beatInterval();
+  while (game.nextJudgeBeat * I + CFG.INPUT_OFFSET + CFG.GOOD_WINDOW < game.songTime) {
+    const k = game.nextJudgeBeat++;
+    if (!game.judged.has(k) && CFG.REST_BEATS && !requiredAction(k)) {
+      game.judged.set(k, 'rest');  // optional beat left alone to save energy
+    } else if (!game.judged.has(k)) {
+      game.judged.set(k, 'empty'); // missed with no tap at all
+      registerMiss('MISS', 'no tap', false);
+    }
+    game.judged.delete(k - 8); // keep the map small
+  }
+}
+
+/** Corners passed without any drift attempt count as a miss. */
+function checkMissedCorners() {
+  for (const c of game.corners) {
+    if (c.judged || game.dist <= c.d + CFG.DRIFT_ZONE_AFTER) continue;
+    c.judged = true;
+    c.result = 'miss';
+    registerMiss('MISSED CORNER', 'drift on the beat', true);
+  }
+}
+
+/** Called once each time the song clock crosses beat k. */
+function onBeat(k) {
+  game.beatFlash = 1;
+  game.beatAccent = k >= 0 && k % 4 === 0;
+  if (k < 0 && k >= -CFG.COUNTDOWN_BEATS) {
+    pushMessage(String(-k), COLORS.white, W / 2, H / 2 - 60, true, 0.5);
+  } else if (k === 0) {
+    pushMessage('GO!', COLORS.cyan, W / 2, H / 2 - 60, true, 0.8);
+    game.speed = CFG.START_SPEED;
+  }
+}
+
+/** Award checkpoint bonuses as the car crosses each checkpoint line. */
+function checkCheckpoints() {
+  for (const cp of game.checkpoints) {
+    if (cp.passed || game.dist < cp.d) continue;
+    cp.passed = true;
+    cp.clean = game.collisionsSinceCheckpoint === 0;
+    game.collisionsSinceCheckpoint = 0;
+    if (cp.clean) {
+      const bonus = Math.round(CFG.CHECKPOINT_BONUS * comboMultiplier());
+      game.score += bonus;
+      pushMessage(`CHECKPOINT ${cp.index} · CLEAN +${bonus}`, COLORS.cyan, W / 2, CFG.PLAYER_Y - 150);
+      sfx('drift');
+    } else {
+      pushMessage(`CHECKPOINT ${cp.index}`, COLORS.white, W / 2, CFG.PLAYER_Y - 150);
+      sfx('good');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Tutorial (levels with `tutorial: true`)
+// ---------------------------------------------------------------------
+/** Next corner the player hasn't finished yet. */
+function upcomingCorner() {
+  return game.corners.find(c => game.dist < c.d + c.len) || null;
+}
+
+/**
+ * Tutorial steps, shown one at a time. `start` says when a step may appear;
+ * `end` (given the seconds it has been visible) says when it is done.
+ */
+const TUTORIAL_STEPS = [
+  {
+    text: 'Hold W or UP to accelerate; tap near the beat for a boost.',
+    sub: 'Tap when the markers in the beat lane meet the ring at the bottom.',
+    start: () => game.songTime >= -CFG.COUNTDOWN_BEATS * beatInterval(),
+    end: age => (age > 4 && game.stats.perfect + game.stats.good >= 3) || age > 12 || cornerIsNear()
+  },
+  {
+    text: 'Perfect timing increases your speed and score.',
+    sub: 'PERFECT = big boost. GOOD = smaller boost. MISS = you slow down.',
+    start: () => true,
+    end: age => age > 4.5 || cornerIsNear()
+  },
+  {
+    text: 'Press SPACE near the corner to begin drifting.',
+    sub: 'Orange chevrons mark the drift zone. Press SPACE on a beat inside it.',
+    start: () => cornerIsNear(),
+    end: age => {
+      const c = upcomingCorner();
+      return !c || c.judged || game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE - 60 || age > 10;
+    }
+  },
+  {
+    text: 'Steer in the direction of the corner while drifting.',
+    sub: 'Hold SPACE and the arrow key the chevrons point to until the road straightens.',
+    start: () => true,
+    end: age => {
+      const c = game.corners[0];
+      return (c && game.dist > c.d + c.len) || age > 8;
+    }
+  },
+  {
+    text: 'Stay on the track and maintain your combo.',
+    sub: 'Walls and cones break your combo. Clean checkpoints give bonus points.',
+    start: () => true,
+    end: age => age > 4.5
+  },
+  {
+    text: 'Reach the finish line before the timer expires.',
+    sub: 'Keep tapping on the beat. Watch TIME LEFT at the top of the screen.',
+    start: () => game.checkpoints.length < 2 || game.checkpoints[1].passed,
+    end: age => age > 5
+  }
+];
+
+/** Level 2 tips: energy, switches and alternating patterns. */
+const SWITCH_CIRCUIT_STEPS = [
+  {
+    text: 'ENERGY is limited: each tap costs 2, each drift costs 5.',
+    sub: 'PERFECT taps refund 1, PERFECT drifts refund 2. It never refills by itself.',
+    start: () => game.songTime >= -CFG.COUNTDOWN_BEATS * beatInterval(),
+    end: age => age > 6.5
+  },
+  {
+    text: 'Drive onto the glowing SWITCH pad and tap ON THE BEAT.',
+    sub: 'Wrong pad or off-beat taps cost energy. Locked gates send you back.',
+    start: () => game.switches.length > 0 && game.dist > game.switches[0].d - 2200,
+    end: age => {
+      const sw = game.switches[0];
+      return sw.active || game.dist > sw.d + sw.len || age > 10;
+    }
+  },
+  {
+    text: 'PATTERN: ▲ = tap W, ⟲ = tap SPACE, one action per beat.',
+    sub: 'Follow the pattern bar above and the icons in the beat lane.',
+    start: () => game.patterns.length > 0 && game.dist > game.patterns[0].d0 - 1800,
+    end: age => game.dist > game.patterns[0].d0 + 900 || age > 9
+  }
+];
+
+/** Tutorial step lists, referenced by name from LEVELS. */
+const TUTORIALS = {
+  rhythmRoad: TUTORIAL_STEPS,
+  switchCircuit: SWITCH_CIRCUIT_STEPS
+};
+
+function cornerIsNear() {
+  const c = upcomingCorner();
+  return !!c && !c.judged && c.d - CFG.DRIFT_ZONE_BEFORE - game.dist < CFG.CORNER_WARNING;
+}
+
+/** Advance the tutorial: start the current step when allowed, end it when done. */
+function updateTutorial() {
+  const tut = game.tutorial;
+  if (!tut || tut.index >= tut.steps.length) return;
+  const step = tut.steps[tut.index];
+  if (tut.startedAt === null) {
+    if (step.start()) tut.startedAt = game.songTime;
+    return;
+  }
+  if (step.end(game.songTime - tut.startedAt)) {
+    tut.index += 1;
+    tut.startedAt = null;
+    updateTutorial(); // let the next step start immediately if it can
+  }
+}
+
 
