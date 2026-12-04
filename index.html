@@ -1251,4 +1251,163 @@ function switchPadX(sw, decoy) {
 
 const SWITCH_PAD_HALF = 70; // half-width of a pad in px
 
+/** The pad the car is on right now: { sw, decoy } or null. */
+function switchPadUnderCar() {
+  for (const sw of game.switches) {
+    if (game.dist < sw.d || game.dist > sw.d + sw.len) continue;
+    for (const decoy of [false, true]) {
+      if (Math.abs(game.car.x - switchPadX(sw, decoy)) <= SWITCH_PAD_HALF + 6) return { sw, decoy };
+    }
+  }
+  return null;
+}
+
+/** An acceleration tap on a pad: on-beat on the right pad opens its gate. */
+function handleSwitchTap(quality) {
+  const pad = switchPadUnderCar();
+  if (!pad || pad.sw.active) return;
+  if (pad.decoy) {
+    badSwitch(pad.sw, 'WRONG SWITCH', `use the ${pad.sw.name} pad`);
+  } else if (quality === 'perfect' || quality === 'good') {
+    activateSwitch(pad.sw);
+  } else {
+    badSwitch(pad.sw, 'OFF-BEAT SWITCH', 'tap ON the beat');
+  }
+}
+
+function activateSwitch(sw) {
+  sw.active = true;
+  sw.missed = false;
+  game.stats.switches++;
+  const bonus = Math.round(CFG.SWITCH_BONUS * comboMultiplier());
+  game.score += bonus;
+  pushMessage(`SWITCH ${sw.index} ON · GATE OPEN +${bonus}`, sw.color, W / 2, CFG.PLAYER_Y - 150);
+  game.beatFlash = 1;
+  sw.openedAt = game.clock;   // drives the gate-opening animation
+  game.fx.rings.push({ x: game.car.x, y: CFG.PLAYER_Y, color: sw.color, t: game.clock, big: true });
+  sfx('switch');
+  sfx('gate');
+}
+
+/** Incorrect activation: costs energy and breaks the combo. */
+function badSwitch(sw, label, detail) {
+  spendEnergy(CFG.SWITCH_ENERGY_PENALTY);
+  breakCombo(label);
+  game.lastJudge.detail = `${detail} · -${CFG.SWITCH_ENERGY_PENALTY} energy`;
+  pushMessage(`${label} -${CFG.SWITCH_ENERGY_PENALTY}⚡`, COLORS.pink, W / 2, CFG.PLAYER_Y - 150);
+  game.shake = Math.max(game.shake, 0.15);
+  sfx('badDrift');
+}
+
+/**
+ * Mark switches the car drove past without activating, and enforce gates:
+ * a locked gate sends the car back before its switch for another try.
+ */
+function checkSwitchesAndGates() {
+  for (const sw of game.switches) {
+    if (!sw.active && !sw.missed && game.dist > sw.d + sw.len) {
+      sw.missed = true;
+      pushMessage(`SWITCH ${sw.index} MISSED · GATE LOCKED`, COLORS.pink, W / 2, CFG.PLAYER_Y - 150);
+      sfx('miss');
+    }
+    if (!sw.active && game.dist >= sw.gate - 30) {
+      // Locked gate: bounce back before the switch and lose half the speed.
+      game.dist = sw.d - 600;
+      game.speed *= 0.5;
+      game.car.x = roadCenter(game.dist);
+      game.car.vx = 0;
+      game.pendingDrift = null;
+      game.driftAssist = null;
+      game.particles = [];
+      game.invuln = Math.max(game.invuln, 1);
+      game.shake = 0.4;
+      sw.missed = false;
+      breakCombo('GATE LOCKED');
+      pushMessage('GATE LOCKED', COLORS.pink, W / 2, H / 2 - 60, true, 1.2);
+      pushMessage(`Activate the ${sw.name} switch`, COLORS.white, W / 2, H / 2 + 10);
+      sfx('gateLocked');
+      return;
+    }
+    if (sw.active && !sw.passed && game.dist >= sw.gate) {
+      sw.passed = true;
+      sfx('boost'); // whoosh through the open gate
+    }
+  }
+}
+
+/** Judge one accelerate tap. Each beat can only be scored once. */
+function judgeAccel(t) {
+  const { n } = nearestBeat(t);
+  if (n < 0) return; // still in the countdown
+  if (outOfEnergy('accelerate')) return;
+  spendEnergy(CFG.ENERGY_ACCEL_COST);
+  const quality = judgeAccelTiming(t);
+  handleSwitchTap(quality);
+}
+
+/** Timing part of an acceleration tap. Returns 'perfect' | 'good' | 'miss'. */
+function judgeAccelTiming(t) {
+  const { n, off } = nearestBeat(t);
+  const a = Math.abs(off);
+
+  if (game.judged.get(n) === 'empty' || game.judged.get(n) === 'rest') {
+    // A late tap on a beat that already expired untapped: show it as a late
+    // MISS, but don't count the same beat as missed twice.
+    game.judged.set(n, 'miss');
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+    setJudge('MISS', COLORS.pink, timingDetail(off));
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return 'miss';
+  }
+
+  if (game.judged.has(n)) {
+    // Extra tap on a beat that was already used: no score, small slowdown.
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+    setJudge('MISS', COLORS.pink, 'extra tap');
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return 'miss';
+  }
+
+  const expected = requiredAction(n);
+  if (expected === 'D' && a <= CFG.GOOD_WINDOW) {
+    wrongPatternAction(n, expected);
+    return 'miss';
+  }
+
+  if (a <= CFG.PERFECT_WINDOW) {
+    game.judged.set(n, 'perfect');
+    game.car.boost = 0.35;
+    if (expected === 'A') game.stats.patternHits++;
+    registerSuccess('PERFECT', CFG.POINTS.ACCEL_PERFECT, CFG.SPEED_PERFECT, COLORS.gold, timingDetail(off), 'perfect');
+    gainEnergy(CFG.ENERGY_PERFECT_ACCEL);
+    return 'perfect';
+  }
+  if (a <= CFG.GOOD_WINDOW) {
+    game.judged.set(n, 'good');
+    game.car.boost = 0.2;
+    if (expected === 'A') game.stats.patternHits++;
+    registerSuccess('GOOD', CFG.POINTS.ACCEL_GOOD, CFG.SPEED_GOOD, COLORS.cyan, timingDetail(off), 'good');
+    return 'good';
+  }
+  game.judged.set(n, 'miss');
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+  registerMiss('MISS', timingDetail(off), true);
+  sfx('miss');
+  return 'miss';
+}
+
+/** Corner whose drift-entry window contains the car right now. */
+function cornerInDriftZone() {
+  return game.corners.find(c =>
+    game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE && game.dist <= c.d + CFG.DRIFT_ZONE_AFTER) || null;
+}
+
+/** Corner whose whole span (entry zone through the curve) contains the car. */
+function cornerInSpan() {
+  return game.corners.find(c =>
+    game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE && game.dist <= c.d + c.len) || null;
+}
+
 
