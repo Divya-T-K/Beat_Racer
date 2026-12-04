@@ -855,3 +855,400 @@ function generateTrack() {
   game.scenery = generateScenery(rng).sort((a, b) => a.d - b.d);
 }
 
+/** Index of the first scenery item with d >= target (scenery is sorted by d). */
+function firstSceneryIndex(target) {
+  const arr = game.scenery;
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if (arr[m].d < target) lo = m + 1; else hi = m;
+  }
+  return lo;
+}
+
+/** Seeded corners + obstacles (used by levels without a fixed layout). */
+function generateCornersAndObstacles(rng) {
+  // Corners: the road swings from one side of the screen to the other.
+  const corners = [];
+  let off = 0;
+  let d = 2200;
+  while (d < CFG.TRACK_LENGTH - 1800) {
+    const sign = off > 0 ? -1 : off < 0 ? 1 : (rng() < 0.5 ? -1 : 1);
+    const target = sign * (110 + rng() * 70);
+    const len = 800 + rng() * 300;
+    corners.push({ d, len, from: off, to: target, dir: Math.sign(target - off), judged: false, result: null });
+    off = target;
+    d += len + 1100 + rng() * 900;
+  }
+  game.corners = corners;
+
+  // Obstacles stay off the corners so the drift sections are fair.
+  const inCorner = x => corners.some(c => x > c.d - 450 && x < c.d + c.len + 250);
+  const obstacles = [];
+  d = 1000;
+  while (d < CFG.TRACK_LENGTH - 500) {
+    const u = (rng() * 2 - 1) * 0.72;   // lateral position: -1 left edge .. 1 right edge
+    const type = rng() < 0.6 ? 'cone' : 'barrier';
+    const pair = rng() < 0.3 && Math.abs(u) > 0.3;
+    const pd = d + rng() * 40;
+    const pu = clamp(-u + (rng() - 0.5) * 0.3, -0.75, 0.75);
+    if (!inCorner(d)) {
+      obstacles.push(makeObstacle(d, u, type));
+      // Sometimes add a second cone on the opposite side, leaving a gap in the middle.
+      if (pair) obstacles.push(makeObstacle(pd, pu, 'cone'));
+    }
+    d += 380 + rng() * 420;
+  }
+  game.obstacles = obstacles;
+}
+
+/** Seeded roadside scenery for the whole track length. */
+function generateScenery(rng) {
+  const scenery = [];
+  const types = ['tree', 'tree', 'building', 'tower'];
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 110) {
+    for (const side of [-1, 1]) {
+      if (rng() < 0.8) {
+        scenery.push({
+          d: s + rng() * 60,
+          side,
+          off: 40 + rng() * 170,
+          type: types[Math.floor(rng() * types.length)],
+          size: 14 + rng() * 16,
+          tint: rng()
+        });
+      }
+    }
+  }
+  // Street lamps at regular intervals right next to the rumble strips.
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 300) {
+    scenery.push({ d: s, side: -1, off: 10, type: 'lamp', size: 6, tint: 0 });
+    scenery.push({ d: s + 150, side: 1, off: 10, type: 'lamp', size: 6, tint: 0 });
+  }
+  return scenery;
+}
+
+function makeObstacle(d, u, type) {
+  return { d, u, type, hit: false, hitT: 0, flyDir: 1 };
+}
+
+// ---------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------
+/** Reset everything about the current race (car, score, speed, clocks, track). */
+function resetRace() {
+  generateTrack();
+  game.dist = 0;
+  game.speed = 0;
+  game.time = 0;
+  // Start half a beat before the first countdown tick.
+  game.songTime = -(CFG.COUNTDOWN_BEATS + 0.5) * beatInterval();
+  game.score = 0;
+  game.crashes = 0;
+  game.collisionsSinceCheckpoint = 0;
+  game.loseReason = '';
+  const steps = TUTORIALS[currentLevel().tutorial];
+  game.tutorial = steps ? { steps, index: 0, startedAt: null } : null;
+  game.energy = CFG.RESOURCE_CAP;   // null when the level has no energy system
+  throttleEnergyTime = 0;
+  game.energyDelta = null;          // { v, t } for the HUD's +/- readout
+  game.energyEmptyWarned = false;
+  game.driftLatch = false;          // true when the latest drift press was accepted
+  game.invuln = 0;
+  game.shake = 0;
+  game.fxTimer = 0;
+  game.finishBonus = 0;
+  game.finalTime = 0;
+  game.particles = [];
+  game.messages = [];
+  game.fx = { flash: null, rings: [], miss: -9, laneShake: -9, comboBump: -9, comboPop: null, screech: 0 };
+  game.displayScore = 0;
+  game.confettiUntil = 0;
+  game.judged = new Map();
+  game.nextJudgeBeat = 0;
+  game.combo = 0;
+  game.missStreak = 0;
+  game.lastJudge = null;
+  game.beatFlash = 0;
+  game.pendingDrift = null;
+  game.driftAssist = null;
+  game.instability = 0;
+  game.wallCooldown = 0;
+  game.stats = { perfect: 0, good: 0, miss: 0, drifts: 0, patternHits: 0, switches: 0, maxCombo: 0 };
+  inputQueue.length = 0;
+  Object.assign(game.car, {
+    x: roadCenter(0), vx: 0, angle: 0,
+    drifting: false, driftDir: 0, boost: 0, scraping: false, steer: 0,
+    wheelPhase: 0, steerVis: 0, braking: false
+  });
+  stopScheduledAudio();
+}
+
+/** Title screen "Start Game" begins at Level 1. */
+function startGame() {
+  startLevel(0);
+}
+
+/** Load a level's rules and track, then start racing it. */
+function startLevel(index) {
+  applyLevel(index);
+  restartRace();
+}
+
+/** From the Level Complete screen: go on to the next level. */
+function continueToNextLevel() {
+  if (game.levelIndex + 1 < LEVELS.length) startLevel(game.levelIndex + 1);
+}
+
+function hasNextLevel() {
+  return game.levelIndex + 1 < LEVELS.length;
+}
+
+/** Instant restart of the current level: works from PLAYING, PAUSED, WIN and LOSE. */
+function restartRace() {
+  ensureAudio();
+  resetRace();
+  game.state = STATE.PLAYING;
+}
+
+/** Pause freezes the song clock and silences the beat; resume continues seamlessly. */
+function togglePause() {
+  if (game.state === STATE.PLAYING) {
+    game.state = STATE.PAUSED;
+    mouse.drift = false;
+    inputQueue.length = 0;
+    stopScheduledAudio();
+    if (audio.ctx) audio.ctx.suspend();
+  } else if (game.state === STATE.PAUSED) {
+    game.state = STATE.PLAYING;
+    ensureAudio();
+  }
+}
+
+function goToTitle() {
+  applyLevel(0);
+  resetRace();
+  game.state = STATE.TITLE;
+}
+
+/** Obstacle hits still allowed before the next one loses the race. */
+function hitsLeft() {
+  return Math.max(0, CFG.COLLISION_LIMIT - game.crashes);
+}
+
+/** Seconds left on a timed level (null when the level has no timer). */
+function timeLeft() {
+  return CFG.TIME_LIMIT == null ? null : Math.max(0, CFG.TIME_LIMIT - game.time);
+}
+
+function winRace() {
+  game.state = STATE.WIN;
+  game.finalTime = game.time;
+  game.finishBonus = (CFG.TIME_LIMIT != null
+    ? Math.round(timeLeft() * 25)
+    : Math.max(0, Math.round(5000 - game.time * 40))) + hitsLeft() * 500;
+  game.score += game.finishBonus;
+  stopScheduledAudio();
+  recordResult();
+  const finalLevel = !hasNextLevel();
+  sfx(finalLevel ? 'victory' : 'win');
+  game.confettiUntil = game.clock + (finalLevel ? 4 : 2.5);
+  burst(game.car.x, CFG.PLAYER_Y - 40, 60, [COLORS.cyan, COLORS.purple, COLORS.orange, COLORS.white], 420, 'air');
+}
+
+/** Keep the best run per level (this session + saved best in localStorage). */
+function recordResult() {
+  const run = { score: Math.floor(game.score), time: game.finalTime, maxCombo: game.stats.maxCombo };
+  const prev = game.results[game.levelIndex];
+  if (!prev || run.score > prev.score) game.results[game.levelIndex] = run;
+  const best = loadBest();
+  const key = String(LEVELS[game.levelIndex].id);
+  if (!best[key] || run.score > best[key].score) {
+    best[key] = run;
+    try { localStorage.setItem('beatRacer.best.v1', JSON.stringify(best)); } catch (err) { /* storage unavailable */ }
+  }
+}
+
+function loadBest() {
+  try { return JSON.parse(localStorage.getItem('beatRacer.best.v1')) || {}; } catch (err) { return {}; }
+}
+
+/** Title-like screens where the attract-mode car drives itself. */
+function isMenuState() {
+  return game.state === STATE.TITLE || game.state === STATE.LEVEL_SELECT;
+}
+
+function openLevelSelect() {
+  if (!isMenuState()) goToTitle();
+  game.state = STATE.LEVEL_SELECT;
+}
+
+function loseRace(reason) {
+  game.loseReason = reason;
+  game.state = STATE.LOSE;
+  game.finalTime = game.time;
+  game.car.drifting = false;
+  stopScheduledAudio();
+  sfx('lose');
+  burst(game.car.x, CFG.PLAYER_Y, 50, [COLORS.orange, COLORS.hotOrange, '#ffd166'], 360, 'air');
+}
+
+// ---------------------------------------------------------------------
+// Rhythm judging & scoring
+// ---------------------------------------------------------------------
+/** Current score multiplier from the combo tiers. */
+function comboMultiplier() {
+  let mult = 1;
+  for (const tier of CFG.COMBO_TIERS) if (game.combo >= tier.combo) mult = tier.mult;
+  return mult;
+}
+
+/** Nearest beat to song time t and the signed offset from it (seconds). */
+function nearestBeat(t) {
+  const I = beatInterval();
+  const adj = t - CFG.INPUT_OFFSET;
+  const n = Math.round(adj / I);
+  return { n, off: adj - n * I };
+}
+
+/** Text for a timing offset; also records it for the HUD timing needle. */
+function timingDetail(off) {
+  game.fx.lastTap = { off, t: game.clock };
+  const ms = Math.round(Math.abs(off) * 1000);
+  if (ms <= 15) return 'ON BEAT';
+  return `${off < 0 ? 'EARLY' : 'LATE'} ${ms}ms`;
+}
+
+function setJudge(text, color, detail) {
+  game.lastJudge = { text, color, detail: detail || '', t: game.clock };
+}
+
+/** A successful action: combo up, multiplied points, optional speed gain. */
+function registerSuccess(label, basePoints, speedGain, color, detail, kind) {
+  const multBefore = comboMultiplier();
+  game.combo += 1;
+  game.missStreak = 0;
+  game.stats.maxCombo = Math.max(game.stats.maxCombo, game.combo);
+  if (label.startsWith('PERFECT')) game.stats.perfect++; else game.stats.good++;
+  const points = Math.round(basePoints * comboMultiplier());
+  game.score += points;
+  game.speed = clamp(game.speed + speedGain, CFG.MIN_SPEED, CFG.MAX_SPEED);
+  setJudge(label, color, detail);
+  pushMessage(`${label} +${points}`, color);
+  sfx(kind);
+  if (speedGain > 0) sfx('boost');
+  // Visual feedback: screen flash + ring burst (stronger for PERFECT).
+  const perfect = label.startsWith('PERFECT');
+  game.fx.flash = { color, t: game.clock, strength: perfect ? 0.22 : 0.12 };
+  game.fx.rings.push({ x: game.car.x, y: CFG.PLAYER_Y, color, t: game.clock, big: perfect });
+  game.fx.comboBump = game.clock;
+  const multAfter = comboMultiplier();
+  if (multAfter > multBefore) {
+    game.fx.comboPop = { mult: multAfter, t: game.clock };
+    sfx('combo');
+  }
+}
+
+/** A missed beat or action; repeated misses break the combo. */
+function registerMiss(label, detail, showFloating) {
+  game.stats.miss++;
+  game.missStreak += 1;
+  setJudge(label, COLORS.pink, detail);
+  game.fx.laneShake = game.clock;
+  if (showFloating) {
+    pushMessage(label, COLORS.pink);
+    game.fx.miss = game.clock; // red vignette warning
+  }
+  if (game.missStreak >= CFG.COMBO_BREAK_MISSES && game.combo > 0) {
+    game.combo = 0;
+    pushMessage('COMBO BREAK', COLORS.pink, game.car.x, CFG.PLAYER_Y - 110);
+  }
+}
+
+function breakCombo(label) {
+  game.fx.miss = game.clock;
+  game.fx.laneShake = game.clock;
+  if (game.combo > 0) pushMessage('COMBO BREAK', COLORS.pink, game.car.x, CFG.PLAYER_Y - 110);
+  game.combo = 0;
+  game.missStreak = 0;
+  setJudge(label, COLORS.pink, 'combo lost');
+}
+
+// ---------------------------------------------------------------------
+// Energy (resource cap) — only active when CFG.RESOURCE_CAP is a number
+// ---------------------------------------------------------------------
+function energyEnabled() {
+  return CFG.RESOURCE_CAP != null;
+}
+
+/** Spend energy (clamped at 0). Energy never regenerates on its own. */
+function spendEnergy(amount) {
+  if (!energyEnabled() || amount <= 0) return;
+  game.energy = Math.max(0, game.energy - amount);
+  game.energyDelta = { v: -amount, t: game.clock };
+  if (game.energy === 0 && !game.energyEmptyWarned) {
+    game.energyEmptyWarned = true;
+    pushMessage('ENERGY EMPTY', COLORS.pink, W / 2, H / 2 - 40, true, 1.4);
+  }
+}
+
+/** Refund energy from PERFECT actions, never above the cap. */
+function gainEnergy(amount) {
+  if (!energyEnabled() || amount <= 0) return;
+  game.energy = Math.min(CFG.RESOURCE_CAP, game.energy + amount);
+  game.energyDelta = { v: amount, t: game.clock };
+}
+
+/** True when an action can't be paid for (and shows why). */
+function outOfEnergy(action) {
+  if (!energyEnabled() || game.energy > 0) return false;
+  setJudge('NO ENERGY', COLORS.pink, `cannot ${action}`);
+  pushMessage('NO ENERGY', COLORS.pink);
+  sfx('miss');
+  return true;
+}
+
+// ---------------------------------------------------------------------
+// Rhythm patterns (alternating ACCEL / DRIFT beats)
+// ---------------------------------------------------------------------
+/** Pattern section containing world distance d, if any. */
+function patternAt(d) {
+  return game.patterns.find(pt => d >= pt.d0 && d <= pt.d1) || null;
+}
+
+/** Deterministic action for beat k inside a pattern: even = ACCEL, odd = DRIFT. */
+function patternActionForBeat(k) {
+  return k % 2 === 0 ? 'A' : 'D';
+}
+
+/** Action beat k requires, given where the car is now (null = free beat). */
+function requiredAction(k) {
+  return patternAt(game.dist) ? patternActionForBeat(k) : null;
+}
+
+/** Action beat k will require, projecting where the car will be at that beat. */
+function projectedAction(k) {
+  const dAtBeat = game.dist + game.speed * Math.max(0, k * beatInterval() - game.songTime);
+  return patternAt(dAtBeat) ? patternActionForBeat(k) : null;
+}
+
+/** Wrong action for a pattern beat (e.g. ACCEL on a DRIFT beat). */
+function wrongPatternAction(n, expected) {
+  const prev = game.judged.get(n);
+  if (!prev || prev === 'empty' || prev === 'rest') game.judged.set(n, 'miss');
+  registerMiss('WRONG ACTION', `this beat is ${expected === 'A' ? 'ACCEL ▲' : 'DRIFT ⟲'}`, true);
+  sfx('miss');
+}
+
+// ---------------------------------------------------------------------
+// Environmental switches & gates
+// ---------------------------------------------------------------------
+/** Screen X of a switch pad (correct lane, or the decoy lane). */
+function switchPadX(sw, decoy) {
+  const side = decoy ? -sw.side : sw.side;
+  return roadCenter(game.dist) + side * CFG.ROAD_HALF * 0.5;
+}
+
+const SWITCH_PAD_HALF = 70; // half-width of a pad in px
+
+
