@@ -602,3 +602,256 @@ function readInput() {
     drift: keys.has('Space') || mouse.drift
   };
 }
+
+/** Song time at which a DOM event happened (sub-frame accurate). */
+function songTimeAtEvent(e) {
+  const now = performance.now();
+  let ts = e && e.timeStamp > 0 ? e.timeStamp : now;
+  if (Math.abs(ts - now) > 1000) ts = now; // guard against non-monotonic timestamps
+  return game.songTime + clamp((ts - lastFrameNow) / 1000, 0, 0.05);
+}
+
+function queueAction(type, e) {
+  if (game.state !== STATE.PLAYING) return;
+  inputQueue.push({ type, t: songTimeAtEvent(e) });
+}
+
+// ---------------------------------------------------------------------
+// Audio (Web Audio API — all sounds are synthesized, no files)
+// ---------------------------------------------------------------------
+const audio = {
+  ctx: null,
+  master: null,
+  noise: null,
+  muted: (() => { try { return localStorage.getItem('beatRacer.muted') === '1'; } catch (err) { return false; } })(),
+  nextHalf: 0,        // next half-beat index to schedule
+  scheduled: []       // { node, when } so future sounds can be cancelled on pause
+};
+
+/** Create/resume the AudioContext. Must be called from a user gesture. */
+function ensureAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!audio.ctx) {
+    audio.ctx = new AC();
+    audio.master = audio.ctx.createGain();
+    audio.master.gain.value = audio.muted ? 0 : 0.6;
+    audio.master.connect(audio.ctx.destination);
+    const len = Math.floor(audio.ctx.sampleRate * 0.4);
+    audio.noise = audio.ctx.createBuffer(1, len, audio.ctx.sampleRate);
+    const data = audio.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  }
+  if (audio.ctx.state === 'suspended') audio.ctx.resume();
+}
+
+function toggleMute() {
+  audio.muted = !audio.muted;
+  if (audio.muted) stopScheduledAudio(); // cut the queued beat immediately
+  if (audio.master) audio.master.gain.value = audio.muted ? 0 : 0.6;
+  try { localStorage.setItem('beatRacer.muted', audio.muted ? '1' : '0'); } catch (err) { /* storage unavailable */ }
+}
+
+/** Oscillator voice with a fast attack and exponential decay. */
+function voice(type, freq, when, dur, vol, freqEnd) {
+  const c = audio.ctx;
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, when);
+  if (freqEnd) o.frequency.exponentialRampToValueAtTime(freqEnd, when + dur);
+  g.gain.setValueAtTime(0.0001, when);
+  g.gain.exponentialRampToValueAtTime(vol, when + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  o.connect(g);
+  g.connect(audio.master);
+  o.start(when);
+  o.stop(when + dur + 0.02);
+  return o;
+}
+
+/** Filtered noise burst (hi-hats, crashes, scrapes). */
+function noiseBurst(when, dur, vol, filterType, freq) {
+  const c = audio.ctx;
+  const s = c.createBufferSource();
+  s.buffer = audio.noise;
+  const f = c.createBiquadFilter();
+  f.type = filterType;
+  f.frequency.value = freq;
+  const g = c.createGain();
+  g.gain.setValueAtTime(vol, when);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  s.connect(f); f.connect(g); g.connect(audio.master);
+  s.start(when);
+  s.stop(when + dur + 0.02);
+  return s;
+}
+
+/**
+ * Background rhythm, generated per half-beat step h (even = on the beat,
+ * odd = off-beat). Each level theme has its own bass line and arpeggio;
+ * the kick always lands exactly on the judged beats.
+ */
+function playHalfStep(h, when) {
+  const nodes = [];
+  const music = theme().music;
+  if (h % 2 === 0) {
+    const k = h / 2;
+    if (k < -CFG.COUNTDOWN_BEATS) return nodes;
+    if (k < 0) {
+      nodes.push(voice('square', 880, when, 0.1, 0.16));            // countdown tick
+      return nodes;
+    }
+    if (k === 0) {
+      nodes.push(voice('square', 1318, when, 0.25, 0.14));          // GO
+      nodes.push(voice('square', 1760, when, 0.25, 0.1));
+    }
+    const accent = k % 4 === 0;
+    nodes.push(voice('sine', 150, when, 0.22, accent ? 1 : 0.75, 42)); // kick
+    if (accent) nodes.push(voice('square', 2200, when, 0.02, 0.06));    // downbeat click
+    if (k % 2 === 1) {                                                  // snare on 2 and 4
+      nodes.push(noiseBurst(when, 0.14, 0.22, 'bandpass', 1800));
+      nodes.push(voice('triangle', 190, when, 0.08, 0.12, 120));
+    }
+  } else if (h > 0) {
+    nodes.push(noiseBurst(when, 0.05, 0.14, 'highpass', 7000));     // hi-hat
+    const bar = Math.floor((h - 1) / 8);
+    nodes.push(voice('triangle', music.bass[bar % music.bass.length], when, 0.2, 0.32));
+    const arp = music.arp[Math.floor((h - 1) / 2) % music.arp.length];
+    nodes.push(voice(music.arpWave, arp, when, 0.16, 0.05));        // quiet arpeggio
+  }
+  return nodes;
+}
+
+/** Schedule beat sounds slightly ahead, mapped from the game's song clock. */
+function scheduleAudio() {
+  if (!audio.ctx || audio.ctx.state !== 'running') return;
+  const half = beatInterval() / 2;
+  const now = audio.ctx.currentTime;
+  // Compensate for output latency so sounds are heard on the beat.
+  const latency = Math.min((audio.ctx.outputLatency || 0) + (audio.ctx.baseLatency || 0), 0.1);
+  while (audio.nextHalf * half <= game.songTime + CFG.AUDIO_LOOKAHEAD) {
+    const h = audio.nextHalf++;
+    const when = now + (h * half - game.songTime) - latency;
+    if (when < now - 0.01 || audio.muted) continue; // too late, or muted: create nothing
+    for (const node of playHalfStep(h, Math.max(now, when))) {
+      audio.scheduled.push({ node, when });
+    }
+  }
+  compactInPlace(audio.scheduled, sc => sc.when > now - 1);
+}
+
+/** Cancel queued (not yet heard) beat sounds and rewind the scheduler. */
+function stopScheduledAudio() {
+  if (audio.ctx) {
+    const now = audio.ctx.currentTime;
+    for (const s of audio.scheduled) {
+      if (s.when > now - 0.001) {
+        try { s.node.stop(); } catch (err) { /* already stopped */ }
+      }
+    }
+  }
+  audio.scheduled = [];
+  audio.nextHalf = Math.floor(game.songTime / (beatInterval() / 2)) + 1;
+}
+
+/** Immediate feedback sound effects. */
+function sfx(type) {
+  if (!audio.ctx || audio.ctx.state !== 'running' || audio.muted) return;
+  const t = audio.ctx.currentTime;
+  switch (type) {
+    case 'perfect':
+      voice('triangle', 1046, t, 0.12, 0.22);
+      voice('triangle', 1568, t + 0.04, 0.14, 0.18);
+      break;
+    case 'good':
+      voice('triangle', 880, t, 0.1, 0.18);
+      break;
+    case 'miss':
+      voice('sawtooth', 180, t, 0.15, 0.1, 90);
+      break;
+    case 'drift':
+      [784, 1046, 1318].forEach((f, i) => voice('triangle', f, t + i * 0.05, 0.12, 0.18));
+      break;
+    case 'badDrift':
+      voice('square', 140, t, 0.25, 0.12, 60);
+      break;
+    case 'wall':
+      noiseBurst(t, 0.12, 0.25, 'lowpass', 1500);
+      break;
+    case 'crash':
+      noiseBurst(t, 0.4, 0.5, 'lowpass', 800);
+      voice('sawtooth', 120, t, 0.3, 0.15, 40);
+      break;
+    case 'win':
+      [523, 659, 784, 1046].forEach((f, i) => voice('triangle', f, t + i * 0.09, 0.2, 0.2));
+      [523, 659, 784].forEach(f => voice('square', f * 2, t + 0.4, 0.5, 0.06));
+      break;
+    case 'victory':                                   // final victory fanfare
+      [392, 523, 659, 784, 659, 784, 1046].forEach((f, i) => voice('triangle', f, t + i * 0.11, 0.24, 0.22));
+      [523, 659, 784, 1046].forEach(f => voice('square', f, t + 0.8, 0.9, 0.05));
+      break;
+    case 'boost':                                     // acceleration whoosh
+      voice('sawtooth', 160, t, 0.18, 0.06, 520);
+      noiseBurst(t, 0.15, 0.08, 'highpass', 2500);
+      break;
+    case 'screech':                                   // drifting tyre squeal
+      noiseBurst(t, 0.12, 0.05, 'bandpass', 2600 + Math.random() * 600);
+      break;
+    case 'switch':                                    // switch activated
+      [659, 988, 1318, 1976].forEach((f, i) => voice('square', f, t + i * 0.04, 0.12, 0.08));
+      break;
+    case 'gate':                                      // gate sliding open
+      voice('sawtooth', 900, t + 0.1, 0.45, 0.07, 180);
+      noiseBurst(t + 0.1, 0.4, 0.1, 'bandpass', 900);
+      break;
+    case 'gateLocked':                                // locked gate buzz
+      voice('square', 90, t, 0.45, 0.14);
+      voice('square', 95, t, 0.45, 0.1);
+      break;
+    case 'combo':                                     // multiplier went up
+      [784, 988, 1175, 1568].forEach((f, i) => voice('triangle', f, t + i * 0.05, 0.1, 0.16));
+      break;
+    case 'ui':                                        // button click
+      voice('square', 1200, t, 0.04, 0.06, 900);
+      break;
+    case 'lose':
+      [392, 311, 262, 196].forEach((f, i) => voice('sawtooth', f, t + i * 0.12, 0.2, 0.1));
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Track generation (corners + obstacles + scenery)
+// ---------------------------------------------------------------------
+/**
+ * Build the current level's track. Levels with a fixed `layout` use it
+ * as-is; otherwise corners and obstacles are generated from the seed.
+ * Scenery is always seeded, so it is also identical on every restart.
+ */
+function generateTrack() {
+  const rng = mulberry32(CFG.SEED);
+  const layout = currentLevel().layout;
+
+  if (layout) {
+    let from = 0;
+    game.corners = layout.corners.map(c => {
+      const corner = { d: c.d, len: c.len, from, to: c.to, dir: Math.sign(c.to - from), judged: false, result: null };
+      from = c.to;
+      return corner;
+    });
+    game.obstacles = layout.obstacles.map(o => makeObstacle(o.d, o.u, o.type));
+    game.checkpoints = layout.checkpoints.map((d, i) => ({ d, index: i + 1, passed: false, clean: false }));
+    game.switches = (layout.switches || []).map((sw, i) => ({
+      ...sw, index: i + 1, active: false, missed: false, gate: layout.gates[i]
+    }));
+    game.patterns = (layout.patterns || []).map(pt => ({ ...pt }));
+  } else {
+    generateCornersAndObstacles(rng);
+    game.checkpoints = [];
+    game.switches = [];
+    game.patterns = [];
+  }
+  game.scenery = generateScenery(rng).sort((a, b) => a.d - b.d);
+}
+
