@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Beat Racer</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(ellipse at center, #120a3a 0%, #05071a 70%);
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;          /* stop touch scrolling/zooming while playing */
+    user-select: none;
+    -webkit-user-select: none;
+    border-radius: 6px;
+    background: #0a0f2e;
+    box-shadow: 0 0 40px rgba(0, 229, 255, 0.25), 0 0 2px #b14cff;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Beat Racer game"></canvas>
+
+<script>
+'use strict';
+
+/* =====================================================================
+   BEAT RACER — LEVEL 1 "RHYTHM ROAD" (on top of Phase 2 core rhythm racing)
+   Built on the Phase 1 racing scene. Adds:
+   - A deterministic beat clock (configurable BPM, default 120) that only
+     advances while PLAYING, so pause/resume never jumps.
+   - Web Audio beat track scheduled ahead of time from that clock.
+   - Judged acceleration taps (PERFECT / GOOD / MISS) and judged drifts
+     into marked corners, combo + multiplier scoring.
+   - Rhythm HUD: BPM, beat lane with next-beat pulse, feedback, combo,
+     drift status and corner warnings.
+   Level 1 adds a level system (LEVELS / applyLevel), a fixed beginner track
+   with three checkpoints, a 120 s timer, a collision limit, a step-by-step
+   tutorial and a Level Complete screen with Continue / Restart.
+   Level 2 "NEON SWITCH CIRCUIT" adds a 100-unit energy cap, beat-timed
+   switch pads that open gates, and alternating ACCEL/DRIFT pattern zones.
+   Phase 5 polish (presentation only, no rule changes): per-level themes and
+   parallax, animated car, hit/miss flashes, multiplier pop-ups, a generated
+   background track with more sound effects, mute button, level select,
+   final victory screen, distinct win/lose looks and screen transitions.
+   ===================================================================== */
+
+// ---------------------------------------------------------------------
+// Constants & configuration
+// ---------------------------------------------------------------------
+const W = 960;   // logical canvas width
+const H = 600;   // logical canvas height
+
+const STATE = Object.freeze({
+  TITLE: 'TITLE',
+  LEVEL_SELECT: 'LEVEL_SELECT',
+  PLAYING: 'PLAYING',
+  PAUSED: 'PAUSED',
+  WIN: 'WIN',
+  LOSE: 'LOSE'
+});
+
+const COLORS = {
+  cyan: '#00e5ff',
+  purple: '#b14cff',
+  deepPurple: '#4a1a9e',
+  orange: '#ff8a00',
+  hotOrange: '#ff5e1a',
+  gold: '#ffc94a',
+  pink: '#ff3ea5',
+  navy: '#0a0f2e',
+  deepNavy: '#05071a',
+  road: '#1a1f4a',
+  roadAlt: '#1e2556',
+  white: '#f4f7ff'
+};
+
+const CFG = {
+  // --- Track ---
+  TRACK_LENGTH: 30000,     // world units from start line to finish line
+  ROAD_HALF: 170,          // half the drivable road width (px)
+  RUMBLE: 14,              // rumble strip width (px)
+  PLAYER_Y: 470,           // fixed screen Y of the car (camera follows car)
+  SEED: 20261202,          // fixed seed => same track on every restart
+
+  // --- Rhythm ---
+  BPM: 120,                // beats per minute (120 => 500 ms per beat)
+  PERFECT_WINDOW: 0.100,   // seconds either side of a beat
+  GOOD_WINDOW: 0.200,
+  INPUT_OFFSET: 0,         // seconds; raise if your setup registers taps late
+  COUNTDOWN_BEATS: 3,      // "3, 2, 1" before GO on beat 0
+  AUDIO_LOOKAHEAD: 0.15,   // how far ahead (s) beat sounds are scheduled
+  COMBO_BREAK_MISSES: 2,   // consecutive misses that reset the combo
+  COMBO_TIERS: [           // combo needed -> score multiplier
+    { combo: 0, mult: 1 },
+    { combo: 10, mult: 1.5 },
+    { combo: 20, mult: 2 },
+    { combo: 35, mult: 3 },
+    { combo: 50, mult: 4 }
+  ],
+  POINTS: { ACCEL_PERFECT: 100, ACCEL_GOOD: 50, DRIFT_PERFECT: 150, DRIFT_GOOD: 75 },
+
+  // --- Speed ---
+  MIN_SPEED: 180,          // world units / second, floor once the race starts
+  MAX_SPEED: 760,
+  SPEED_PERFECT: 70,       // instant speed gain for a PERFECT tap
+  SPEED_GOOD: 40,
+  SPEED_MISS: 30,          // speed lost on a MISS tap
+  THROTTLE_ACCEL: 300,     // continuous acceleration while W / Up is held
+  THROTTLE_ENERGY_PER_SECOND: 2,
+  COAST: 35,               // natural slowdown per second (keep tapping!)
+  BRAKE: 700,
+  DRIFT_DRAG: 90,          // slowdown while drifting without a good corner entry
+
+  // --- Steering / drifting ---
+  STEER_ACCEL: 2800,       // lateral acceleration (normal grip)
+  STEER_ACCEL_DRIFT: 2400, // lateral acceleration while drifting
+  GRIP: 7,                 // lateral damping (higher = less slide)
+  GRIP_DRIFT: 1.6,         // low damping while drifting = sliding feel
+  MAX_LAT: 430,
+  MAX_LAT_DRIFT: 580,
+  COUNTER_STEER: 0.35,     // steering authority against the locked drift direction
+  DRIFT_ZONE_BEFORE: 260,  // drift may start this far before a corner...
+  DRIFT_ZONE_AFTER: 160,   // ...and up to this far into it
+  DRIFT_STEER_GRACE: 0.15, // seconds to add steering after pressing Space
+  BAD_DRIFT_SPEED_LOSS: 90,
+  BAD_DRIFT_INSTABILITY: 0.6,
+  INSTABILITY_DECAY: 0.35, // per second
+
+  // --- Collisions ---
+  WALL_DRAG: 260,          // speed lost per second scraping a wall
+  WALL_IMPACT_SPEED: 220,  // lateral speed into a wall that counts as a hit
+  CAR_HW: 16,              // car half width
+  CAR_HH: 30,              // car half height
+  COLLISION_LIMIT: 2,      // obstacle hits allowed; exceeding it = LOSE
+  INVULN_TIME: 1.5,        // seconds of invulnerability after a crash
+  CRASH_PENALTY: 250,
+  SPEED_TO_KMH: 0.4,       // display conversion for the speedometer
+
+  // --- Level rules (overridden per level) ---
+  START_SPEED: 180,        // speed given on GO
+  TIME_LIMIT: null,        // seconds; null = no countdown timer
+  WOBBLE: 28,              // gentle sine sway added to the road (px)
+  CORNER_WARNING: 1500,    // how far ahead (world px) corners are announced
+  CHECKPOINT_BONUS: 500,   // points for reaching a checkpoint with no collisions
+  PX_PER_UNIT: null,       // world px per displayed track unit (null = % only)
+
+  // --- Energy resource (only when RESOURCE_CAP is a number) ---
+  RESOURCE_CAP: null,      // max energy; null = no energy system (Level 1)
+  ENERGY_ACCEL_COST: 2,    // every acceleration attempt
+  ENERGY_DRIFT_COST: 5,    // every drift attempt
+  ENERGY_PERFECT_ACCEL: 1, // refunded by a PERFECT acceleration
+  ENERGY_PERFECT_DRIFT: 2, // refunded by a PERFECT drift
+  SWITCH_ENERGY_PENALTY: 8,// wrong / off-beat switch activation
+  SWITCH_BONUS: 200,       // points for an on-beat switch activation
+  STALL_SPEED: 40,         // with 0 energy, dropping below this = out of energy
+  REST_BEATS: false,       // true: untapped beats outside patterns are not misses
+  ENGINE_OFF_COAST: 12     // coast multiplier once energy is empty (engine off)
+};
