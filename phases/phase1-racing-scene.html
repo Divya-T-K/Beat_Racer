@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Beat Racer — Phase 1</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(ellipse at center, #120a3a 0%, #05071a 70%);
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;          /* stop touch scrolling/zooming while playing */
+    user-select: none;
+    -webkit-user-select: none;
+    border-radius: 6px;
+    background: #0a0f2e;
+    box-shadow: 0 0 40px rgba(0, 229, 255, 0.25), 0 0 2px #b14cff;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Beat Racer game"></canvas>
+
+<script>
+'use strict';
+
+/* =====================================================================
+   BEAT RACER — PHASE 1
+   A top-down neon racing scene with responsive controls, HUD, game
+   states and instant restart. The rhythm/beat scoring system is NOT
+   part of this phase; the score here is distance + drift based.
+   ===================================================================== */
+
+// ---------------------------------------------------------------------
+// Constants & configuration
+// ---------------------------------------------------------------------
+const W = 960;   // logical canvas width
+const H = 600;   // logical canvas height
+
+const STATE = Object.freeze({
+  TITLE: 'TITLE',
+  PLAYING: 'PLAYING',
+  PAUSED: 'PAUSED',
+  WIN: 'WIN',
+  LOSE: 'LOSE'
+});
+
+const COLORS = {
+  cyan: '#00e5ff',
+  purple: '#b14cff',
+  deepPurple: '#4a1a9e',
+  orange: '#ff8a00',
+  hotOrange: '#ff5e1a',
+  pink: '#ff3ea5',
+  navy: '#0a0f2e',
+  deepNavy: '#05071a',
+  road: '#1a1f4a',
+  roadAlt: '#1e2556',
+  white: '#f4f7ff'
+};
+
+const CFG = {
+  TRACK_LENGTH: 24000,     // world units from start line to finish line
+  ROAD_HALF: 170,          // half the drivable road width (px)
+  RUMBLE: 14,              // rumble strip width (px)
+  PLAYER_Y: 470,           // fixed screen Y of the car (camera follows car)
+  MAX_SPEED: 720,          // world units / second
+  ACCEL: 380,
+  BRAKE: 700,
+  COAST: 140,              // natural slowdown when not accelerating
+  DRIFT_DRAG: 70,          // extra slowdown while drifting
+  STEER_ACCEL: 2800,       // lateral acceleration (normal grip)
+  STEER_ACCEL_DRIFT: 2400, // lateral acceleration while drifting
+  GRIP: 7,                 // lateral damping (higher = less slide)
+  GRIP_DRIFT: 1.6,         // low damping while drifting = sliding feel
+  MAX_LAT: 430,
+  MAX_LAT_DRIFT: 580,
+  WALL_DRAG: 260,          // speed lost per second scraping a wall
+  CAR_HW: 16,              // car half width
+  CAR_HH: 30,              // car half height
+  INTEGRITY: 3,            // crashes allowed before LOSE
+  INVULN_TIME: 1.5,        // seconds of invulnerability after a crash
+  CRASH_PENALTY: 250,
+  SPEED_TO_KMH: 0.4,       // display conversion for the speedometer
+  SEED: 20261202           // fixed seed => same track on every restart
+};
+
+const OBSTACLE_SIZE = {
+  cone: { hw: 12, hh: 12 },
+  barrier: { hw: 30, hh: 10 }
+};
+
+const HUD_HEIGHT = 58;
+
+// ---------------------------------------------------------------------
+// Canvas setup (responsive, crisp on high-DPI screens)
+// ---------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let renderScale = 1;
+
+/** Fit the 960x600 logical canvas inside the window, keeping aspect ratio. */
+function resizeCanvas() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
+  const cssW = Math.max(1, Math.floor(W * scale));
+  const cssH = Math.max(1, Math.floor(H * scale));
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  renderScale = canvas.width / W;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ---------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Small deterministic PRNG so the track layout is identical on restart. */
+function mulberry32(seed) {
+  let a = seed;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Pseudo-random 0..1 from an integer (used for stable speed-line positions). */
+function hash01(i) {
+  const s = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+function roundRectPath(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+function formatTime(t) {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  const cs = Math.floor((t * 100) % 100);
+  return `${m}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------
+// Track geometry
+// ---------------------------------------------------------------------
+/**
+ * Screen X of the road centre at world distance d.
+ * Two sine waves give a flowing curved track; the first ~900 units are
+ * eased in so the race starts on a straight.
+ */
+function roadCenter(d) {
+  const ramp = smoothstep(0, 900, d);
+  return W / 2 + ramp * (170 * Math.sin(d * 0.0011) + 60 * Math.sin(d * 0.0031 + 1.3));
+}
+
+/** Convert a world distance to a screen Y given the current camera distance. */
+function worldToScreenY(d) {
+  return CFG.PLAYER_Y - (d - game.dist);
+}
+
+// ---------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------
+const game = {
+  state: STATE.TITLE,
+  dist: 0,            // distance travelled (camera position)
+  speed: 0,
+  time: 0,
+  score: 0,
+  integrity: CFG.INTEGRITY,
+  crashes: 0,
+  invuln: 0,
+  car: { x: W / 2, vx: 0, angle: 0, drifting: false, accelerating: false, scraping: false, steer: 0 },
+  obstacles: [],
+  scenery: [],
+  particles: [],
+  messages: [],
+  shake: 0,
+  fxTimer: 0,
+  driftChain: 0,
+  finishBonus: 0,
+  finalTime: 0,
+  clock: 0            // always-running clock for UI animation
+};
+
+// ---------------------------------------------------------------------
+// Input state
+// ---------------------------------------------------------------------
+const keys = new Set();
+const mouse = { x: W / 2, y: H / 2, down: false, drift: false, active: false };
+
+const GAME_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD'
+]);
+const STEER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'KeyA', 'KeyD']);
+
+/** Merge keyboard and mouse into one control snapshot for this frame. */
+function readInput() {
+  const left = keys.has('ArrowLeft') || keys.has('KeyA');
+  const right = keys.has('ArrowRight') || keys.has('KeyD');
+  let steer = (right ? 1 : 0) - (left ? 1 : 0);
+
+  // Mouse steering: steer toward the pointer's X (only below the HUD bar).
+  // A small damping term on vx keeps the car from overshooting the pointer.
+  if (steer === 0 && mouse.active && mouse.y > HUD_HEIGHT + 6) {
+    const dx = mouse.x - game.car.x;
+    steer = Math.abs(dx) < 4 ? 0 : clamp((dx - game.car.vx * 0.12) / 70, -1, 1);
+  }
+
+  return {
+    steer,
+    accel: keys.has('ArrowUp') || keys.has('KeyW') || mouse.down,
+    brake: keys.has('ArrowDown') || keys.has('KeyS'),
+    drift: keys.has('Space') || mouse.drift
+  };
+}
+
+// ---------------------------------------------------------------------
+// Track generation (obstacles + scenery)
+// ---------------------------------------------------------------------
+/** Build obstacle and scenery lists from the fixed seed. */
+function generateTrack() {
+  const rng = mulberry32(CFG.SEED);
+  const obstacles = [];
+  let d = 1000;
+  while (d < CFG.TRACK_LENGTH - 500) {
+    const u = (rng() * 2 - 1) * 0.72;   // lateral position: -1 left edge .. 1 right edge
+    obstacles.push(makeObstacle(d, u, rng() < 0.6 ? 'cone' : 'barrier'));
+    // Sometimes add a second cone on the opposite side, leaving a gap in the middle.
+    if (rng() < 0.3 && Math.abs(u) > 0.3) {
+      obstacles.push(makeObstacle(d + rng() * 40, clamp(-u + (rng() - 0.5) * 0.3, -0.75, 0.75), 'cone'));
+    }
+    d += 380 + rng() * 420;
+  }
+
+  const scenery = [];
+  const types = ['tree', 'tree', 'building', 'tower'];
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 110) {
+    for (const side of [-1, 1]) {
+      if (rng() < 0.8) {
+        scenery.push({
+          d: s + rng() * 60,
+          side,
+          off: 40 + rng() * 170,
+          type: types[Math.floor(rng() * types.length)],
+          size: 14 + rng() * 16,
+          tint: rng()
+        });
+      }
+    }
+  }
+  // Street lamps at regular intervals right next to the rumble strips.
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 300) {
+    scenery.push({ d: s, side: -1, off: 10, type: 'lamp', size: 6, tint: 0 });
+    scenery.push({ d: s + 150, side: 1, off: 10, type: 'lamp', size: 6, tint: 0 });
+  }
+
+  game.obstacles = obstacles;
+  game.scenery = scenery;
+}
+
+function makeObstacle(d, u, type) {
+  return { d, u, type, hit: false, hitT: 0, flyDir: 1 };
+}
+
+// ---------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------
+/** Reset everything about the current race (car, score, speed, timer, track). */
+function resetRace() {
+  game.dist = 0;
+  game.speed = 0;
+  game.time = 0;
+  game.score = 0;
+  game.integrity = CFG.INTEGRITY;
+  game.crashes = 0;
+  game.invuln = 0;
+  game.shake = 0;
+  game.fxTimer = 0;
+  game.driftChain = 0;
+  game.finishBonus = 0;
+  game.finalTime = 0;
+  game.particles = [];
+  game.messages = [];
+  Object.assign(game.car, {
+    x: roadCenter(0), vx: 0, angle: 0,
+    drifting: false, accelerating: false, scraping: false, steer: 0
+  });
+  generateTrack();
+}
+
+function startGame() {
+  restartRace();
+}
+
+/** Instant restart: works from PLAYING, PAUSED, WIN and LOSE. */
+function restartRace() {
+  resetRace();
+  game.state = STATE.PLAYING;
+  pushMessage('GO!', COLORS.cyan, W / 2, H / 2 - 60, true);
+}
+
+function togglePause() {
+  if (game.state === STATE.PLAYING) {
+    game.state = STATE.PAUSED;
+    mouse.down = false;
+    mouse.drift = false;
+  } else if (game.state === STATE.PAUSED) {
+    game.state = STATE.PLAYING;
+  }
+}
+
+function goToTitle() {
+  resetRace();
+  game.state = STATE.TITLE;
+}
+
+function winRace() {
+  game.state = STATE.WIN;
+  game.finalTime = game.time;
+  game.finishBonus = Math.max(0, Math.round(4000 - game.time * 40)) + game.integrity * 500;
+  game.score += game.finishBonus;
+  burst(game.car.x, CFG.PLAYER_Y - 40, 60, [COLORS.cyan, COLORS.purple, COLORS.orange, COLORS.white], 420, 'air');
+}
+
+function loseRace() {
+  game.state = STATE.LOSE;
+  game.finalTime = game.time;
+  burst(game.car.x, CFG.PLAYER_Y, 50, [COLORS.orange, COLORS.hotOrange, '#ffd166'], 360, 'air');
+}
+
+// ---------------------------------------------------------------------
+// Particles & floating messages
+// ---------------------------------------------------------------------
+/**
+ * Add a particle. `scroll` particles are stuck to the road surface and
+ * move down the screen with the car's speed (skid marks, smoke).
+ */
+function addParticle(p) {
+  if (game.particles.length > 600) game.particles.shift();
+  game.particles.push(Object.assign({ vx: 0, vy: 0, size: 3, scroll: 1, layer: 'air', rot: 0, vr: 0 }, p, { max: p.life }));
+}
+
+function burst(x, y, count, colors, power, layer) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = power * (0.3 + Math.random() * 0.7);
+    addParticle({
+      type: 'debris', x, y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 0.5 + Math.random() * 0.6,
+      size: 2 + Math.random() * 4,
+      color: colors[i % colors.length],
+      vr: (Math.random() - 0.5) * 20,
+      scroll: 0.5, layer
+    });
+  }
+}
+
+function pushMessage(text, color, x = game.car.x, y = CFG.PLAYER_Y - 70, big = false) {
+  game.messages.push({ text, color, x, y, t: 0, life: big ? 1.0 : 1.2, big });
+}
+
+/** Rotate a car-local point into screen space (for wheel/exhaust emitters). */
+function carPoint(lx, ly) {
+  const c = Math.cos(game.car.angle), s = Math.sin(game.car.angle);
+  return { x: game.car.x + lx * c - ly * s, y: CFG.PLAYER_Y + lx * s + ly * c };
+}
+
+function updateParticles(dt) {
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += (p.vy + game.speed * p.scroll) * dt;
+    p.vx *= Math.exp(-3 * dt);
+    p.vy *= Math.exp(-3 * dt);
+    p.rot += p.vr * dt;
+    if (p.type === 'smoke') p.size += 26 * dt;
+  }
+  game.particles = game.particles.filter(p => p.life > 0 && p.y < H + 60);
+
+  for (const m of game.messages) m.t += dt;
+  game.messages = game.messages.filter(m => m.t < m.life);
+}
+
+/** Spawn drift smoke, skid marks and wall sparks at a fixed rate. */
+function emitCarEffects(dt) {
+  game.fxTimer += dt;
+  if (game.fxTimer < 1 / 60) return;
+  game.fxTimer = 0;
+  const car = game.car;
+
+  if (car.drifting) {
+    for (const side of [-1, 1]) {
+      const w = carPoint(side * 13, 22);
+      addParticle({ type: 'skid', x: w.x, y: w.y, life: 1.6, size: 5, color: 'rgba(8,8,20,0.75)', layer: 'ground' });
+      addParticle({
+        type: 'smoke', x: w.x, y: w.y + 6,
+        vx: (Math.random() - 0.5) * 60 - car.vx * 0.2, vy: 30 + Math.random() * 40,
+        life: 0.6, size: 6, color: 'rgba(200,170,255,0.35)', scroll: 0.6, layer: 'ground'
+      });
+    }
+  }
+
+  if (car.scraping && game.speed > 40) {
+    const side = car.x < roadCenter(game.dist) ? -1 : 1;
+    for (let i = 0; i < 3; i++) {
+      addParticle({
+        type: 'spark', x: car.x + side * CFG.CAR_HW, y: CFG.PLAYER_Y + (Math.random() - 0.5) * 40,
+        vx: side * (80 + Math.random() * 160), vy: (Math.random() - 0.5) * 120,
+        life: 0.35, size: 2, color: Math.random() < 0.5 ? COLORS.orange : '#ffe28a', scroll: 0.8
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------
+/** Top-level update; dispatches on the current state. */
+function update(dt) {
+  game.clock += dt;
+  game.shake = Math.max(0, game.shake - dt);
+
+  switch (game.state) {
+    case STATE.TITLE:
+      updateTitle(dt);
+      break;
+    case STATE.PLAYING:
+      updatePlaying(dt);
+      break;
+    case STATE.PAUSED:
+      return; // world fully frozen
+    case STATE.WIN:
+    case STATE.LOSE:
+      updateAftermath(dt);
+      break;
+  }
+
+  for (const o of game.obstacles) if (o.hit) o.hitT += dt;
+  updateParticles(dt);
+}
+
+/** Attract mode behind the title screen: the car auto-drives the track. */
+function updateTitle(dt) {
+  game.speed = 280;
+  game.dist += game.speed * dt;
+  if (game.dist > CFG.TRACK_LENGTH - 2000) game.dist = 0;
+  const target = roadCenter(game.dist + 80);
+  const prev = game.car.x;
+  game.car.x = lerp(game.car.x, target, 1 - Math.exp(-3 * dt));
+  game.car.angle = lerp(game.car.angle, clamp((game.car.x - prev) / Math.max(dt, 1e-3) / 900, -0.4, 0.4), 1 - Math.exp(-8 * dt));
+}
+
+/** Core driving physics, scoring, collisions and win/lose checks. */
+function updatePlaying(dt) {
+  const car = game.car;
+  const input = readInput();
+  car.steer = input.steer;
+
+  // --- Longitudinal (forward) speed ---
+  if (input.accel) game.speed += CFG.ACCEL * dt;
+  else game.speed -= CFG.COAST * dt;
+  if (input.brake) game.speed -= CFG.BRAKE * dt;
+  const drifting = input.drift && game.speed > 160;
+  if (drifting) game.speed -= CFG.DRIFT_DRAG * dt;
+  game.speed = clamp(game.speed, 0, CFG.MAX_SPEED);
+
+  // --- Lateral (steering) movement ---
+  // Steering authority grows with speed; drifting lowers grip so the car slides.
+  const speedFactor = 0.3 + 0.7 * Math.min(1, game.speed / (CFG.MAX_SPEED * 0.55));
+  const steerAccel = (drifting ? CFG.STEER_ACCEL_DRIFT : CFG.STEER_ACCEL) * speedFactor;
+  car.vx += input.steer * steerAccel * dt;
+  car.vx *= Math.exp(-(drifting ? CFG.GRIP_DRIFT : CFG.GRIP) * dt);
+  const maxLat = (drifting ? CFG.MAX_LAT_DRIFT : CFG.MAX_LAT) * speedFactor;
+  car.vx = clamp(car.vx, -maxLat, maxLat);
+  car.x += car.vx * dt;
+
+  // --- Keep the car on the track (walls at the road edges) ---
+  constrainCarToRoad();
+  if (car.scraping && game.speed > 0) {
+    game.speed = Math.max(0, game.speed - CFG.WALL_DRAG * dt);
+  }
+
+  // --- Visual body angle ---
+  const steerTilt = (car.vx / CFG.MAX_LAT_DRIFT) * 0.45;
+  const driftTilt = drifting ? input.steer * 0.35 + Math.sign(car.vx) * 0.1 : 0;
+  car.angle = lerp(car.angle, steerTilt + driftTilt, 1 - Math.exp(-10 * dt));
+
+  // --- Advance along the track ---
+  game.dist += game.speed * dt;
+  game.time += dt;
+
+  // --- Score (Phase 1: distance + drift; rhythm scoring comes later) ---
+  game.score += game.speed * dt * 0.05;
+  if (drifting && game.speed > 250) {
+    const pts = 45 * dt;
+    game.score += pts;
+    game.driftChain += pts;
+  }
+  if (!drifting) {
+    if (car.drifting && game.driftChain >= 10) {
+      pushMessage(`DRIFT +${Math.round(game.driftChain)}`, COLORS.purple);
+    }
+    game.driftChain = 0;
+  }
+  car.drifting = drifting;
+  car.accelerating = input.accel;
+
+  game.invuln = Math.max(0, game.invuln - dt);
+  emitCarEffects(dt);
+
+  checkObstacleCollisions();
+  if (game.state !== STATE.PLAYING) return;
+
+  if (game.dist >= CFG.TRACK_LENGTH) winRace();
+}
+
+/** After WIN/LOSE the car coasts to a stop while the overlay is shown. */
+function updateAftermath(dt) {
+  const car = game.car;
+  game.speed *= Math.exp(-(game.state === STATE.WIN ? 1.2 : 4) * dt);
+  game.dist += game.speed * dt;
+  car.vx *= Math.exp(-5 * dt);
+  car.x += car.vx * dt;
+  car.drifting = false;
+  car.accelerating = false;
+  constrainCarToRoad();
+  car.scraping = false;
+  car.angle = lerp(car.angle, 0, 1 - Math.exp(-4 * dt));
+}
+
+/** Clamp the car between the road walls at its current row. */
+function constrainCarToRoad() {
+  const car = game.car;
+  const cx = roadCenter(game.dist);
+  const minX = cx - CFG.ROAD_HALF + CFG.CAR_HW + 2;
+  const maxX = cx + CFG.ROAD_HALF - CFG.CAR_HW - 2;
+  car.scraping = false;
+  if (car.x < minX) {
+    car.x = minX;
+    if (car.vx < 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  } else if (car.x > maxX) {
+    car.x = maxX;
+    if (car.vx > 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  }
+}
+
+/** AABB test between the car and nearby obstacles. */
+function checkObstacleCollisions() {
+  const car = game.car;
+  for (const o of game.obstacles) {
+    if (o.hit) continue;
+    const dy = o.d - game.dist;
+    if (dy < -60 || dy > 60) continue;
+    const ox = roadCenter(o.d) + o.u * CFG.ROAD_HALF;
+    const oy = CFG.PLAYER_Y - dy;
+    const s = OBSTACLE_SIZE[o.type];
+    if (Math.abs(ox - car.x) < s.hw + CFG.CAR_HW - 3 && Math.abs(oy - CFG.PLAYER_Y) < s.hh + CFG.CAR_HH - 4) {
+      o.hit = true;
+      o.flyDir = ox < car.x ? -1 : 1;
+      burst(ox, oy, 14, [COLORS.orange, COLORS.white, COLORS.hotOrange], 260, 'air');
+      if (game.invuln <= 0) {
+        crash(o.flyDir);
+        if (game.state !== STATE.PLAYING) return;
+      }
+    }
+  }
+}
+
+/** Apply crash penalties; LOSE when the hull integrity runs out. */
+function crash(dir) {
+  game.integrity -= 1;
+  game.crashes += 1;
+  game.speed *= 0.4;
+  game.car.vx -= dir * 180;
+  game.invuln = CFG.INVULN_TIME;
+  game.shake = 0.45;
+  game.score = Math.max(0, game.score - CFG.CRASH_PENALTY);
+  pushMessage(`CRASH! -${CFG.CRASH_PENALTY}`, COLORS.pink);
+  if (game.integrity <= 0) loseRace();
+}
+
+// ---------------------------------------------------------------------
+// Rendering — world
+// ---------------------------------------------------------------------
+/** Dark-blue ground with a scrolling neon grid. */
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0a2c');
+  g.addColorStop(1, '#070c28');
+  ctx.fillStyle = g;
+  ctx.fillRect(-30, -30, W + 60, H + 60);
+
+  ctx.strokeStyle = 'rgba(177,76,255,0.13)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 64) {
+    ctx.moveTo(x + 0.5, -30);
+    ctx.lineTo(x + 0.5, H + 30);
+  }
+  const GRID = 64;
+  const dMin = game.dist - (H - CFG.PLAYER_Y) - GRID;
+  const dMax = game.dist + CFG.PLAYER_Y + GRID;
+  for (let n = Math.floor(dMin / GRID); n <= Math.ceil(dMax / GRID); n++) {
+    const y = Math.round(worldToScreenY(n * GRID)) + 0.5;
+    ctx.moveTo(-30, y);
+    ctx.lineTo(W + 30, y);
+  }
+  ctx.stroke();
+}
+
+/**
+ * Draw the curved road as thin horizontal strips. Each strip samples the
+ * road centre at its own world distance, which produces smooth curves and
+ * makes markings scroll as the car moves forward.
+ */
+function drawRoad() {
+  const STEP = 3;
+  const half = CFG.ROAD_HALF;
+  const R = CFG.RUMBLE;
+  const leftEdge = [];
+  const rightEdge = [];
+
+  for (let y = -STEP * 2; y <= H + STEP * 2; y += STEP) {
+    const d = game.dist + (CFG.PLAYER_Y - y);
+    const cx = roadCenter(d);
+
+    ctx.fillStyle = (Math.floor(d / 80) & 1) ? COLORS.road : COLORS.roadAlt;
+    ctx.fillRect(cx - half, y, half * 2, STEP + 1);
+
+    ctx.fillStyle = (Math.floor(d / 36) & 1) ? COLORS.orange : COLORS.purple;
+    ctx.fillRect(cx - half - R, y, R, STEP + 1);
+    ctx.fillRect(cx + half, y, R, STEP + 1);
+
+    if ((Math.floor(d / 60) & 1) === 0) {
+      ctx.fillStyle = 'rgba(244,247,255,0.85)';
+      ctx.fillRect(cx - 3, y, 6, STEP + 1);
+    }
+    if (Math.floor(d / 45) % 3 === 0) {
+      ctx.fillStyle = 'rgba(0,229,255,0.35)';
+      ctx.fillRect(cx - half / 2 - 2, y, 4, STEP + 1);
+      ctx.fillRect(cx + half / 2 - 2, y, 4, STEP + 1);
+    }
+
+    leftEdge.push(cx - half - R, y);
+    rightEdge.push(cx + half + R, y);
+  }
+
+  // Neon road boundaries.
+  ctx.save();
+  ctx.strokeStyle = COLORS.cyan;
+  ctx.lineWidth = 3;
+  ctx.shadowColor = COLORS.cyan;
+  ctx.shadowBlur = 14;
+  for (const pts of [leftEdge, rightEdge]) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** Checkered start / finish line with a neon banner. */
+function drawTrackLine(d, label, color) {
+  const y = worldToScreenY(d);
+  if (y < -60 || y > H + 40) return;
+  const cx = roadCenter(d);
+  const half = CFG.ROAD_HALF;
+  const SQ = 17;
+  for (let row = 0; row < 2; row++) {
+    for (let i = 0; i < (half * 2) / SQ; i++) {
+      ctx.fillStyle = (i + row) % 2 ? '#111' : COLORS.white;
+      ctx.fillRect(cx - half + i * SQ, y - SQ * 2 + row * SQ, SQ, SQ);
+    }
+  }
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,7,26,0.85)';
+  roundRectPath(ctx, cx - 80, y - SQ * 2 - 36, 160, 28, 6);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, cx, y - SQ * 2 - 22);
+  ctx.restore();
+}
+
+/** Trees, buildings, towers and street lamps beside the road. */
+function drawScenery() {
+  for (const s of game.scenery) {
+    const y = worldToScreenY(s.d);
+    if (y < -90 || y > H + 90) continue;
+    const x = roadCenter(s.d) + s.side * (CFG.ROAD_HALF + CFG.RUMBLE + s.off + s.size);
+    if (x < -80 || x > W + 80) continue;
+
+    switch (s.type) {
+      case 'tree': {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath(); ctx.arc(x + 5, y + 6, s.size, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? COLORS.deepPurple : '#0f5a63';
+        ctx.beginPath(); ctx.arc(x, y, s.size, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? '#7a2fd6' : '#16a3a3';
+        ctx.beginPath(); ctx.arc(x - s.size * 0.2, y - s.size * 0.2, s.size * 0.6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? COLORS.pink : COLORS.cyan;
+        ctx.beginPath(); ctx.arc(x - s.size * 0.3, y - s.size * 0.3, 2.5, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+      case 'building': {
+        const w = s.size * 2.4, h = s.size * 2.4;
+        ctx.fillStyle = 'rgba(0,0,0,0.4)';
+        ctx.fillRect(x - w / 2 + 6, y - h / 2 + 8, w, h);
+        ctx.fillStyle = '#141a45';
+        ctx.fillRect(x - w / 2, y - h / 2, w, h);
+        ctx.strokeStyle = s.tint < 0.5 ? COLORS.purple : COLORS.cyan;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x - w / 2 + 1, y - h / 2 + 1, w - 2, h - 2);
+        ctx.fillStyle = '#232a63';
+        ctx.fillRect(x - w / 4, y - h / 4, w / 3, h / 4);
+        ctx.fillStyle = COLORS.orange;
+        ctx.fillRect(x + w / 6, y + h / 8, 6, 6);
+        break;
+      }
+      case 'tower': {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath(); ctx.arc(x + 4, y + 5, s.size * 0.7, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#1b1f4f';
+        ctx.beginPath(); ctx.arc(x, y, s.size * 0.7, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = COLORS.orange;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(x, y, s.size * 0.45, 0, Math.PI * 2); ctx.stroke();
+        const blink = (Math.sin(game.clock * 4 + s.tint * 10) + 1) / 2;
+        ctx.fillStyle = `rgba(255,62,165,${0.4 + blink * 0.6})`;
+        ctx.beginPath(); ctx.arc(x, y, 3, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+      case 'lamp': {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const g = ctx.createRadialGradient(x, y, 0, x, y, 34);
+        g.addColorStop(0, 'rgba(255,138,0,0.45)');
+        g.addColorStop(1, 'rgba(255,138,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(x, y, 34, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = '#ffd29a';
+        ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+    }
+  }
+}
+
+/** Traffic cones and striped barriers (knocked-away ones fly off and fade). */
+function drawObstacles() {
+  for (const o of game.obstacles) {
+    let y = worldToScreenY(o.d);
+    if (y < -60 || y > H + 60) continue;
+    let x = roadCenter(o.d) + o.u * CFG.ROAD_HALF;
+    let rot = 0;
+    let alpha = 1;
+    if (o.hit) {
+      if (o.hitT > 0.8) continue;
+      x += o.flyDir * o.hitT * 320;
+      y -= o.hitT * 120;
+      rot = o.flyDir * o.hitT * 9;
+      alpha = 1 - o.hitT / 0.8;
+    }
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    if (o.type === 'cone') {
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      roundRectPath(ctx, -10, -8, 24, 24, 4); ctx.fill();
+      ctx.fillStyle = '#7a2a00';
+      roundRectPath(ctx, -12, -12, 24, 24, 4); ctx.fill();
+      ctx.shadowColor = COLORS.orange;
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = COLORS.orange;
+      ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = COLORS.white;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#ffd29a';
+      ctx.beginPath(); ctx.arc(0, 0, 2, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const { hw, hh } = OBSTACLE_SIZE.barrier;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(-hw + 4, -hh + 5, hw * 2, hh * 2);
+      ctx.save();
+      roundRectPath(ctx, -hw, -hh, hw * 2, hh * 2, 4);
+      ctx.clip();
+      ctx.fillStyle = '#1a1f4a';
+      ctx.fillRect(-hw, -hh, hw * 2, hh * 2);
+      ctx.fillStyle = COLORS.orange;
+      for (let sx = -hw - 20; sx < hw + 20; sx += 16) {
+        ctx.beginPath();
+        ctx.moveTo(sx, hh); ctx.lineTo(sx + 8, hh);
+        ctx.lineTo(sx + 8 + 20, -hh); ctx.lineTo(sx + 20, -hh);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.restore();
+      ctx.strokeStyle = COLORS.orange;
+      ctx.shadowColor = COLORS.orange;
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 2;
+      roundRectPath(ctx, -hw, -hh, hw * 2, hh * 2, 4); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = COLORS.cyan;
+      ctx.fillRect(-hw + 2, -3, 4, 6);
+      ctx.fillRect(hw - 6, -3, 4, 6);
+    }
+    ctx.restore();
+  }
+}
+
+/** The player's car, drawn top-down with canvas shapes only. */
+function drawCar() {
+  const car = game.car;
+  // Blink during post-crash invulnerability.
+  if (game.invuln > 0 && Math.floor(game.invuln * 10) % 2 === 0) ctx.globalAlpha = 0.35;
+
+  ctx.save();
+  ctx.translate(car.x, CFG.PLAYER_Y);
+  ctx.rotate(car.angle);
+
+  // Headlight beams.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const beam = ctx.createLinearGradient(0, -30, 0, -150);
+  beam.addColorStop(0, 'rgba(180,240,255,0.28)');
+  beam.addColorStop(1, 'rgba(180,240,255,0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(-12, -30); ctx.lineTo(-40, -150); ctx.lineTo(40, -150); ctx.lineTo(12, -30);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // Exhaust flame when accelerating.
+  if (car.accelerating && game.state === STATE.PLAYING) {
+    const len = 12 + Math.random() * 10;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const ex of [-7, 7]) {
+      ctx.fillStyle = 'rgba(255,138,0,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(ex - 4, 30); ctx.lineTo(ex, 30 + len); ctx.lineTo(ex + 4, 30);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(0,229,255,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(ex - 2, 30); ctx.lineTo(ex, 30 + len * 0.5); ctx.lineTo(ex + 2, 30);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRectPath(ctx, -14, -24, 34, 60, 9); ctx.fill();
+
+  // Wheels.
+  ctx.fillStyle = '#0b0b12';
+  for (const [wx, wy] of [[-20, -22], [14, -22], [-20, 12], [14, 12]]) {
+    roundRectPath(ctx, wx, wy, 6, 14, 2); ctx.fill();
+  }
+
+  // Body with neon glow.
+  ctx.save();
+  ctx.shadowColor = COLORS.cyan;
+  ctx.shadowBlur = 18;
+  const body = ctx.createLinearGradient(-16, 0, 16, 0);
+  body.addColorStop(0, '#00b8d4');
+  body.addColorStop(0.5, COLORS.cyan);
+  body.addColorStop(1, '#0090b0');
+  ctx.fillStyle = body;
+  roundRectPath(ctx, -16, -30, 32, 60, 9); ctx.fill();
+  ctx.restore();
+
+  // Purple racing stripes.
+  ctx.fillStyle = COLORS.purple;
+  ctx.fillRect(-5, -30, 3, 60);
+  ctx.fillRect(2, -30, 3, 60);
+
+  // Cockpit / windshield.
+  ctx.fillStyle = '#0a1a3a';
+  roundRectPath(ctx, -11, -12, 22, 20, 5); ctx.fill();
+  ctx.fillStyle = 'rgba(0,229,255,0.35)';
+  roundRectPath(ctx, -9, -10, 8, 6, 2); ctx.fill();
+
+  // Rear spoiler.
+  ctx.fillStyle = COLORS.orange;
+  ctx.fillRect(-18, 24, 36, 6);
+  ctx.fillStyle = COLORS.hotOrange;
+  ctx.fillRect(-18, 28, 36, 2);
+
+  // Headlights & tail lights.
+  ctx.fillStyle = '#fff6c2';
+  ctx.fillRect(-13, -30, 7, 3);
+  ctx.fillRect(6, -30, 7, 3);
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillRect(-14, 21, 6, 3);
+  ctx.fillRect(8, 21, 6, 3);
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles(layer) {
+  for (const p of game.particles) {
+    if (p.layer !== layer) continue;
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    if (p.type === 'smoke') {
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+    } else if (p.type === 'skid') {
+      ctx.fillRect(p.x - p.size / 2, p.y - 3, p.size, 6);
+    } else if (p.type === 'spark') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillRect(p.x - 1, p.y - 1, p.size + 1, p.size + 1);
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
+      ctx.restore();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/** Streaks that appear at high speed to sell the sense of velocity. */
+function drawSpeedLines() {
+  const ratio = game.speed / CFG.MAX_SPEED;
+  if (ratio < 0.55 || game.state === STATE.TITLE) return;
+  const strength = (ratio - 0.55) / 0.45;
+  ctx.save();
+  ctx.strokeStyle = `rgba(200,240,255,${0.35 * strength})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < 18; i++) {
+    const side = i % 2 ? 1 : -1;
+    const x = W / 2 + side * (230 + hash01(i) * 260);
+    const y = ((hash01(i + 50) * (H + 200) + game.dist * 1.6) % (H + 200)) - 100;
+    const len = 30 + 70 * strength;
+    ctx.moveTo(x, y);
+    ctx.lineTo(x, y + len);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawMessages() {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const m of game.messages) {
+    const k = m.t / m.life;
+    ctx.globalAlpha = 1 - k;
+    ctx.fillStyle = m.color;
+    ctx.shadowColor = m.color;
+    ctx.shadowBlur = 16;
+    if (m.big) {
+      ctx.font = `italic 900 ${Math.round(72 + k * 40)}px "Arial Black", Impact, sans-serif`;
+      ctx.fillText(m.text, m.x, m.y);
+    } else {
+      ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillText(m.text, m.x, m.y - k * 50);
+    }
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------
+// Rendering — UI (buttons, HUD, screens)
+// ---------------------------------------------------------------------
+/** Canvas-drawn buttons. Each is only visible/clickable in listed states. */
+const BUTTONS = [
+  { id: 'start', x: 360, y: 318, w: 240, h: 58, label: 'START GAME', primary: true, font: 24, states: [STATE.TITLE], action: startGame },
+  { id: 'hudPause', x: 744, y: 11, w: 52, h: 36, label: () => (game.state === STATE.PAUSED ? '▶' : 'II'), states: [STATE.PLAYING, STATE.PAUSED], action: togglePause },
+  { id: 'hudRestart', x: 806, y: 11, w: 136, h: 36, label: '↻ RESTART', primary: true, font: 16, states: [STATE.PLAYING, STATE.PAUSED], action: restartRace },
+  { id: 'resume', x: 380, y: 230, w: 200, h: 50, label: 'RESUME', primary: true, states: [STATE.PAUSED], action: togglePause },
+  { id: 'pauseRestart', x: 380, y: 295, w: 200, h: 50, label: 'RESTART', states: [STATE.PAUSED], action: restartRace },
+  { id: 'pauseMenu', x: 380, y: 360, w: 200, h: 50, label: 'MAIN MENU', states: [STATE.PAUSED], action: goToTitle },
+  { id: 'endRestart', x: 380, y: 345, w: 200, h: 50, label: 'RACE AGAIN', primary: true, states: [STATE.WIN, STATE.LOSE], action: restartRace },
+  { id: 'endMenu', x: 380, y: 405, w: 200, h: 46, label: 'MAIN MENU', states: [STATE.WIN, STATE.LOSE], action: goToTitle }
+];
+
+function visibleButtons() {
+  return BUTTONS.filter(b => b.states.includes(game.state));
+}
+
+function buttonAt(x, y) {
+  return visibleButtons().find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
+}
+
+function drawButton(b) {
+  const hover = buttonAt(mouse.x, mouse.y) === b;
+  ctx.save();
+  roundRectPath(ctx, b.x, b.y, b.w, b.h, 10);
+  const g = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+  if (b.primary) { g.addColorStop(0, COLORS.orange); g.addColorStop(1, COLORS.hotOrange); }
+  else { g.addColorStop(0, '#2a1260'); g.addColorStop(1, '#160a3a'); }
+  ctx.fillStyle = g;
+  ctx.shadowColor = b.primary ? COLORS.orange : COLORS.cyan;
+  ctx.shadowBlur = hover ? 26 : 10;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = hover ? COLORS.white : (b.primary ? '#ffd29a' : COLORS.cyan);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.white;
+  ctx.font = `bold ${b.font || 18}px "Trebuchet MS", "Segoe UI", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(typeof b.label === 'function' ? b.label() : b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+  ctx.restore();
+}
+
+function drawStat(x, label, value, color) {
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(label, x, 20);
+  ctx.fillStyle = color;
+  ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(value, x, 44);
+}
+
+/** Score, speed, time, progress, hull integrity and drift indicator. */
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,7,26,0.8)';
+  ctx.fillRect(0, 0, W, HUD_HEIGHT);
+  const line = ctx.createLinearGradient(0, 0, W, 0);
+  line.addColorStop(0, COLORS.cyan);
+  line.addColorStop(0.5, COLORS.purple);
+  line.addColorStop(1, COLORS.orange);
+  ctx.fillStyle = line;
+  ctx.fillRect(0, HUD_HEIGHT - 2, W, 2);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  drawStat(22, 'SCORE', String(Math.floor(game.score)).padStart(6, '0'), COLORS.cyan);
+  drawStat(168, 'SPEED', `${Math.round(game.speed * CFG.SPEED_TO_KMH)} km/h`, COLORS.orange);
+  drawStat(318, 'TIME', formatTime(game.state === STATE.WIN || game.state === STATE.LOSE ? game.finalTime : game.time), COLORS.white);
+
+  // Track progress bar.
+  const progress = clamp(game.dist / CFG.TRACK_LENGTH, 0, 1);
+  const bx = 458, by = 32, bw = 260, bh = 12;
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(`PROGRESS  ${Math.floor(progress * 100)}%`, bx, 20);
+  roundRectPath(ctx, bx, by, bw, bh, 6);
+  ctx.fillStyle = '#1a1f4a';
+  ctx.fill();
+  if (progress > 0) {
+    roundRectPath(ctx, bx, by, Math.max(bh, bw * progress), bh, 6);
+    const pg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    pg.addColorStop(0, COLORS.cyan);
+    pg.addColorStop(1, COLORS.purple);
+    ctx.fillStyle = pg;
+    ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(0,229,255,0.6)';
+  ctx.lineWidth = 1;
+  roundRectPath(ctx, bx, by, bw, bh, 6);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.white;
+  ctx.fillRect(bx + bw - 3, by - 3, 3, bh + 6); // finish marker
+
+  // Hull integrity (bottom-left).
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.7)';
+  ctx.fillText('HULL', 20, H - 20);
+  for (let i = 0; i < CFG.INTEGRITY; i++) {
+    const x = 70 + i * 24, y = H - 25;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 9); ctx.lineTo(x + 8, y); ctx.lineTo(x, y + 9); ctx.lineTo(x - 8, y);
+    ctx.closePath();
+    if (i < game.integrity) {
+      ctx.fillStyle = COLORS.cyan;
+      ctx.shadowColor = COLORS.cyan;
+      ctx.shadowBlur = 10;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.strokeStyle = 'rgba(255,62,165,0.8)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  // Drift indicator (bottom-centre).
+  if (game.car.drifting && game.state === STATE.PLAYING) {
+    ctx.textAlign = 'center';
+    ctx.font = 'italic 900 26px "Arial Black", Impact, sans-serif';
+    ctx.fillStyle = COLORS.purple;
+    ctx.shadowColor = COLORS.purple;
+    ctx.shadowBlur = 18;
+    ctx.fillText(`DRIFT +${Math.round(game.driftChain)}`, W / 2, H - 56);
+    ctx.shadowBlur = 0;
+  }
+
+  // Controls hint for the first seconds of a race.
+  if (game.state === STATE.PLAYING && game.time < 6) {
+    ctx.globalAlpha = clamp(6 - game.time, 0, 1);
+    ctx.textAlign = 'right';
+    ctx.font = '13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = 'rgba(244,247,255,0.85)';
+    ctx.fillText('W/↑ accelerate · A/D steer · SPACE drift · S/↓ brake · P pause · R restart', W - 18, H - 20);
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+function drawDim(alpha) {
+  ctx.fillStyle = `rgba(5,7,26,${alpha})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawPanel(x, y, w, h, color) {
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 16);
+  ctx.fillStyle = 'rgba(12,10,46,0.94)';
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 30;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawHeading(text, y, color, size = 52) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `italic 900 ${size}px "Arial Black", Impact, sans-serif`;
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 22;
+  ctx.fillText(text, W / 2, y);
+  ctx.restore();
+}
+
+function drawCenteredText(text, y, color, font) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = font;
+  ctx.fillStyle = color;
+  ctx.fillText(text, W / 2, y);
+  ctx.restore();
+}
+
+/** Title screen drawn over the attract-mode race. */
+function drawTitleScreen() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(5,7,26,0.92)');
+  g.addColorStop(0.55, 'rgba(5,7,26,0.72)');
+  g.addColorStop(1, 'rgba(5,7,26,0.9)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Logo.
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'italic 900 100px "Arial Black", Impact, sans-serif';
+  const tg = ctx.createLinearGradient(200, 0, 760, 0);
+  tg.addColorStop(0, COLORS.cyan);
+  tg.addColorStop(0.55, COLORS.purple);
+  tg.addColorStop(1, COLORS.orange);
+  ctx.shadowColor = COLORS.purple;
+  ctx.shadowBlur = 28 + 8 * Math.sin(game.clock * 3);
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = COLORS.deepNavy;
+  ctx.strokeText('BEAT RACER', W / 2, 128);
+  ctx.fillStyle = tg;
+  ctx.fillText('BEAT RACER', W / 2, 128);
+  ctx.restore();
+
+  // Speed chevrons under the logo.
+  ctx.save();
+  ctx.fillStyle = COLORS.orange;
+  for (let i = 0; i < 7; i++) {
+    const x = W / 2 - 105 + i * 30 + ((game.clock * 60) % 30);
+    ctx.globalAlpha = 0.25 + 0.75 * (i / 6);
+    ctx.beginPath();
+    ctx.moveTo(x, 182); ctx.lineTo(x + 12, 190); ctx.lineTo(x, 198);
+    ctx.lineTo(x + 6, 190); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  drawCenteredText('ACCELERATE · DRIFT · FEEL THE BEAT', 222, COLORS.orange, 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('A neon rhythm racer where every boost and drift will ride the music.', 258, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('Phase 1 track test: carve the curves, dodge the hazards, reach the finish line.', 284, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+
+  if (Math.floor(game.clock * 2) % 2 === 0) {
+    drawCenteredText('or press ENTER', 394, 'rgba(0,229,255,0.8)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+
+  // Controls card.
+  drawPanel(170, 418, 620, 150, COLORS.cyan);
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  const rows = [
+    ['KEYBOARD', 'MOUSE / TOUCH'],
+    ['W / ↑   Accelerate', 'Move pointer   Steer'],
+    ['A D / ← →   Steer', 'Hold left button   Accelerate'],
+    ['SPACE   Drift      S / ↓   Brake', 'Hold right button   Drift'],
+    ['P / ESC   Pause      R   Restart', 'Avoid cones & barriers: 3 hits = wreck']
+  ];
+  rows.forEach((r, i) => {
+    const y = 444 + i * 27;
+    ctx.font = i === 0 ? 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif' : '14px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = i === 0 ? COLORS.cyan : 'rgba(244,247,255,0.88)';
+    ctx.textAlign = 'left';
+    ctx.fillText(r[0], 196, y);
+    ctx.fillStyle = i === 0 ? COLORS.purple : 'rgba(244,247,255,0.88)';
+    ctx.fillText(r[1], 500, y);
+  });
+  ctx.restore();
+}
+
+function drawPauseScreen() {
+  drawDim(0.55);
+  drawPanel(290, 140, 380, 315, COLORS.cyan);
+  drawHeading('PAUSED', 190, COLORS.cyan);
+  drawCenteredText('P / ESC to resume · R to restart', 432, 'rgba(244,247,255,0.7)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+function drawEndScreen() {
+  const win = game.state === STATE.WIN;
+  const color = win ? COLORS.cyan : COLORS.pink;
+  drawDim(0.5);
+  drawPanel(290, 130, 380, 345, color);
+  drawHeading(win ? 'FINISH!' : 'WRECKED', 180, color);
+  const font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  const sub = 'rgba(244,247,255,0.9)';
+  if (win) {
+    drawCenteredText(`Time  ${formatTime(game.finalTime)}`, 236, sub, font);
+    drawCenteredText(`Finish bonus  +${game.finishBonus}`, 266, COLORS.orange, font);
+    drawCenteredText(`Final score  ${Math.floor(game.score)}`, 300, COLORS.cyan, 'bold 24px "Trebuchet MS", "Segoe UI", sans-serif');
+  } else {
+    drawCenteredText('Too many crashes — the car is out.', 230, sub, '16px "Trebuchet MS", "Segoe UI", sans-serif');
+    drawCenteredText(`Reached ${Math.floor(clamp(game.dist / CFG.TRACK_LENGTH, 0, 1) * 100)}% in ${formatTime(game.finalTime)}`, 266, COLORS.orange, font);
+    drawCenteredText(`Score  ${Math.floor(game.score)}`, 300, COLORS.cyan, 'bold 24px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+}
+
+/** Draw one full frame: world, then state-specific UI. */
+function render() {
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  if (game.shake > 0) {
+    const m = game.shake * 16;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  drawBackground();
+  drawScenery();
+  drawRoad();
+  drawTrackLine(0, 'START', COLORS.cyan);
+  drawTrackLine(CFG.TRACK_LENGTH, 'FINISH', COLORS.orange);
+  if (game.state !== STATE.TITLE) drawObstacles();
+  drawParticles('ground');
+  drawCar();
+  drawParticles('air');
+  drawSpeedLines();
+  ctx.restore();
+
+  drawMessages();
+
+  switch (game.state) {
+    case STATE.TITLE: drawTitleScreen(); break;
+    case STATE.PLAYING: drawHUD(); break;
+    case STATE.PAUSED: drawHUD(); drawPauseScreen(); break;
+    case STATE.WIN:
+    case STATE.LOSE: drawHUD(); drawEndScreen(); break;
+  }
+  visibleButtons().forEach(drawButton);
+}
+
+// ---------------------------------------------------------------------
+// Input events
+// ---------------------------------------------------------------------
+/** One-shot key actions (start, pause, restart, menu). */
+function handleKeyAction(code) {
+  switch (game.state) {
+    case STATE.TITLE:
+      if (code === 'Enter' || code === 'Space') startGame();
+      break;
+    case STATE.PLAYING:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      break;
+    case STATE.PAUSED:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      else if (code === 'KeyM') goToTitle();
+      break;
+    case STATE.WIN:
+    case STATE.LOSE:
+      if (code === 'Enter' || code === 'KeyR') restartRace();
+      else if (code === 'Escape' || code === 'KeyM') goToTitle();
+      break;
+  }
+}
+
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (STEER_KEYS.has(e.code)) mouse.active = false; // keyboard takes over steering
+  if (!e.repeat) handleKeyAction(e.code);
+});
+
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+});
+
+/** Convert a pointer event to logical 960x600 coordinates. */
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+
+function updateCursor() {
+  if (buttonAt(mouse.x, mouse.y)) canvas.style.cursor = 'pointer';
+  else canvas.style.cursor = game.state === STATE.PLAYING ? 'crosshair' : 'default';
+}
+
+canvas.addEventListener('pointermove', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  if (game.state === STATE.PLAYING) mouse.active = true;
+  updateCursor();
+});
+
+canvas.addEventListener('pointerdown', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  const b = buttonAt(p.x, p.y);
+  if (b) {
+    b.action();
+    updateCursor();
+    return;
+  }
+  if (game.state === STATE.PLAYING) {
+    mouse.active = true;
+    if (e.button === 2) mouse.drift = true;
+    else mouse.down = true;
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+
+canvas.addEventListener('pointerup', e => {
+  if (e.button === 2) mouse.drift = false;
+  else mouse.down = false;
+});
+
+canvas.addEventListener('pointercancel', () => {
+  mouse.down = false;
+  mouse.drift = false;
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/** Auto-pause and release all inputs when the window loses focus. */
+function releaseInputsAndPause() {
+  keys.clear();
+  mouse.down = false;
+  mouse.drift = false;
+  if (game.state === STATE.PLAYING) togglePause();
+}
+window.addEventListener('blur', releaseInputsAndPause);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseInputsAndPause();
+});
+
+// ---------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------
+let lastTime = performance.now();
+
+/** requestAnimationFrame loop with clamped delta time (seconds). */
+function frame(now) {
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  dt = clamp(dt, 0, 0.05); // avoid huge jumps after tab switches
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+resetRace();
+game.state = STATE.TITLE;
+requestAnimationFrame(frame);
+
+// Read-only debug/testing handle (handy for automated QA checks).
+window.__beatRacer = { game, STATE, CFG, restartRace, togglePause, goToTitle };
+</script>
+</body>
+</html>

@@ -1,0 +1,4171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Beat Racer</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(ellipse at center, #120a3a 0%, #05071a 70%);
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;          /* stop touch scrolling/zooming while playing */
+    user-select: none;
+    -webkit-user-select: none;
+    border-radius: 6px;
+    background: #0a0f2e;
+    box-shadow: 0 0 40px rgba(0, 229, 255, 0.25), 0 0 2px #b14cff;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Beat Racer game"></canvas>
+
+<script>
+'use strict';
+
+/* =====================================================================
+   BEAT RACER — LEVEL 1 "RHYTHM ROAD" (on top of Phase 2 core rhythm racing)
+   Built on the Phase 1 racing scene. Adds:
+   - A deterministic beat clock (configurable BPM, default 120) that only
+     advances while PLAYING, so pause/resume never jumps.
+   - Web Audio beat track scheduled ahead of time from that clock.
+   - Judged acceleration taps (PERFECT / GOOD / MISS) and judged drifts
+     into marked corners, combo + multiplier scoring.
+   - Rhythm HUD: BPM, beat lane with next-beat pulse, feedback, combo,
+     drift status and corner warnings.
+   Level 1 adds a level system (LEVELS / applyLevel), a fixed beginner track
+   with three checkpoints, a 120 s timer, a collision limit, a step-by-step
+   tutorial and a Level Complete screen with Continue / Restart.
+   Level 2 "NEON SWITCH CIRCUIT" adds a 100-unit energy cap, beat-timed
+   switch pads that open gates, and alternating ACCEL/DRIFT pattern zones.
+   Phase 5 polish (presentation only, no rule changes): per-level themes and
+   parallax, animated car, hit/miss flashes, multiplier pop-ups, a generated
+   background track with more sound effects, mute button, level select,
+   final victory screen, distinct win/lose looks and screen transitions.
+   ===================================================================== */
+
+// ---------------------------------------------------------------------
+// Constants & configuration
+// ---------------------------------------------------------------------
+const W = 960;   // logical canvas width
+const H = 600;   // logical canvas height
+
+const STATE = Object.freeze({
+  TITLE: 'TITLE',
+  LEVEL_SELECT: 'LEVEL_SELECT',
+  PLAYING: 'PLAYING',
+  PAUSED: 'PAUSED',
+  WIN: 'WIN',
+  LOSE: 'LOSE'
+});
+
+const COLORS = {
+  cyan: '#00e5ff',
+  purple: '#b14cff',
+  deepPurple: '#4a1a9e',
+  orange: '#ff8a00',
+  hotOrange: '#ff5e1a',
+  gold: '#ffc94a',
+  pink: '#ff3ea5',
+  navy: '#0a0f2e',
+  deepNavy: '#05071a',
+  road: '#1a1f4a',
+  roadAlt: '#1e2556',
+  white: '#f4f7ff'
+};
+
+const CFG = {
+  // --- Track ---
+  TRACK_LENGTH: 30000,     // world units from start line to finish line
+  ROAD_HALF: 170,          // half the drivable road width (px)
+  RUMBLE: 14,              // rumble strip width (px)
+  PLAYER_Y: 470,           // fixed screen Y of the car (camera follows car)
+  SEED: 20261202,          // fixed seed => same track on every restart
+
+  // --- Rhythm ---
+  BPM: 120,                // beats per minute (120 => 500 ms per beat)
+  PERFECT_WINDOW: 0.100,   // seconds either side of a beat
+  GOOD_WINDOW: 0.200,
+  INPUT_OFFSET: 0,         // seconds; raise if your setup registers taps late
+  COUNTDOWN_BEATS: 3,      // "3, 2, 1" before GO on beat 0
+  AUDIO_LOOKAHEAD: 0.15,   // how far ahead (s) beat sounds are scheduled
+  COMBO_BREAK_MISSES: 2,   // consecutive misses that reset the combo
+  COMBO_TIERS: [           // combo needed -> score multiplier
+    { combo: 0, mult: 1 },
+    { combo: 10, mult: 1.5 },
+    { combo: 20, mult: 2 },
+    { combo: 35, mult: 3 },
+    { combo: 50, mult: 4 }
+  ],
+  POINTS: { ACCEL_PERFECT: 100, ACCEL_GOOD: 50, DRIFT_PERFECT: 150, DRIFT_GOOD: 75 },
+
+  // --- Speed ---
+  MIN_SPEED: 180,          // world units / second, floor once the race starts
+  MAX_SPEED: 760,
+  SPEED_PERFECT: 70,       // instant speed gain for a PERFECT tap
+  SPEED_GOOD: 40,
+  SPEED_MISS: 30,          // speed lost on a MISS tap
+  COAST: 35,               // natural slowdown per second (keep tapping!)
+  BRAKE: 700,
+  DRIFT_DRAG: 90,          // slowdown while drifting without a good corner entry
+
+  // --- Steering / drifting ---
+  STEER_ACCEL: 2800,       // lateral acceleration (normal grip)
+  STEER_ACCEL_DRIFT: 2400, // lateral acceleration while drifting
+  GRIP: 7,                 // lateral damping (higher = less slide)
+  GRIP_DRIFT: 1.6,         // low damping while drifting = sliding feel
+  MAX_LAT: 430,
+  MAX_LAT_DRIFT: 580,
+  COUNTER_STEER: 0.35,     // steering authority against the locked drift direction
+  DRIFT_ZONE_BEFORE: 260,  // drift may start this far before a corner...
+  DRIFT_ZONE_AFTER: 160,   // ...and up to this far into it
+  DRIFT_STEER_GRACE: 0.15, // seconds to add steering after pressing Space
+  BAD_DRIFT_SPEED_LOSS: 90,
+  BAD_DRIFT_INSTABILITY: 0.6,
+  INSTABILITY_DECAY: 0.35, // per second
+
+  // --- Collisions ---
+  WALL_DRAG: 260,          // speed lost per second scraping a wall
+  WALL_IMPACT_SPEED: 220,  // lateral speed into a wall that counts as a hit
+  CAR_HW: 16,              // car half width
+  CAR_HH: 30,              // car half height
+  COLLISION_LIMIT: 2,      // obstacle hits allowed; exceeding it = LOSE
+  INVULN_TIME: 1.5,        // seconds of invulnerability after a crash
+  CRASH_PENALTY: 250,
+  SPEED_TO_KMH: 0.4,       // display conversion for the speedometer
+
+  // --- Level rules (overridden per level) ---
+  START_SPEED: 180,        // speed given on GO
+  TIME_LIMIT: null,        // seconds; null = no countdown timer
+  WOBBLE: 28,              // gentle sine sway added to the road (px)
+  CORNER_WARNING: 1500,    // how far ahead (world px) corners are announced
+  CHECKPOINT_BONUS: 500,   // points for reaching a checkpoint with no collisions
+  PX_PER_UNIT: null,       // world px per displayed track unit (null = % only)
+
+  // --- Energy resource (only when RESOURCE_CAP is a number) ---
+  RESOURCE_CAP: null,      // max energy; null = no energy system (Level 1)
+  ENERGY_ACCEL_COST: 2,    // every acceleration attempt
+  ENERGY_DRIFT_COST: 5,    // every drift attempt
+  ENERGY_PERFECT_ACCEL: 1, // refunded by a PERFECT acceleration
+  ENERGY_PERFECT_DRIFT: 2, // refunded by a PERFECT drift
+  SWITCH_ENERGY_PENALTY: 8,// wrong / off-beat switch activation
+  SWITCH_BONUS: 200,       // points for an on-beat switch activation
+  STALL_SPEED: 40,         // with 0 energy, dropping below this = out of energy
+  REST_BEATS: false,       // true: untapped beats outside patterns are not misses
+  ENGINE_OFF_COAST: 12     // coast multiplier once energy is empty (engine off)
+};
+
+/** Snapshot of the defaults; each level is applied on top of this. */
+const BASE_CFG = Object.freeze({ ...CFG });
+
+/**
+ * Level definitions. `settings` override CFG; `layout` (optional) is a fixed,
+ * hand-built track in world px. Levels without a layout are generated from SEED.
+ *
+ * Level 1 units: 1 track unit = 16 world px, so 1000 units = 16000 px.
+ * Speed is shown on the HUD in km/h; max 180 km/h = 800 world px/s.
+ */
+const LEVELS = [
+  {
+    id: 1,
+    name: 'RHYTHM ROAD',
+    theme: 'synth',
+    tutorial: 'rhythmRoad',
+    settings: {
+      BPM: 100,
+      START_SPEED: 0,
+      MIN_SPEED: 0,
+      MAX_SPEED: 800,
+      SPEED_TO_KMH: 180 / 800,
+      PX_PER_UNIT: 16,
+      TRACK_LENGTH: 16000,      // 1000 units
+      TIME_LIMIT: 120,
+      COLLISION_LIMIT: 3,
+      RESOURCE_CAP: null,
+      // Forgiving rhythm and drift windows for beginners.
+      PERFECT_WINDOW: 0.120,
+      GOOD_WINDOW: 0.240,
+      COMBO_BREAK_MISSES: 3,
+      DRIFT_ZONE_BEFORE: 420,
+      DRIFT_ZONE_AFTER: 260,
+      DRIFT_STEER_GRACE: 0.25,
+      CORNER_WARNING: 2600,
+      SPEED_PERFECT: 80,
+      SPEED_GOOD: 55,
+      SPEED_MISS: 15,
+      COAST: 25,
+      BAD_DRIFT_SPEED_LOSS: 40,
+      BAD_DRIFT_INSTABILITY: 0.4,
+      WOBBLE: 0,
+      CHECKPOINT_BONUS: 500
+    },
+    layout: {
+      // Straight start, then three wide, clearly marked corners.
+      corners: [
+        { d: 4800, len: 1000, to: 150 },   // right
+        { d: 8800, len: 1100, to: -150 },  // left
+        { d: 12600, len: 1000, to: 100 }   // right
+      ],
+      checkpoints: [4000, 8000, 12000],    // 250, 500, 750 units
+      // Obstacles hug the road edges (|u| >= 0.78) on straights only,
+      // leaving the centre line clear all the way to the finish.
+      obstacles: [
+        { d: 2000, u: 0.8, type: 'cone' },
+        { d: 2700, u: -0.8, type: 'cone' },
+        { d: 3400, u: 0.78, type: 'barrier' },
+        { d: 6600, u: -0.8, type: 'cone' },
+        { d: 7300, u: 0.78, type: 'barrier' },
+        { d: 10400, u: 0.8, type: 'cone' },
+        { d: 11000, u: -0.78, type: 'barrier' },
+        { d: 14600, u: -0.8, type: 'cone' },
+        { d: 15200, u: 0.8, type: 'cone' }
+      ]
+    }
+  },
+  {
+    id: 2,
+    name: 'NEON SWITCH CIRCUIT',
+    theme: 'cyber',
+    tutorial: 'switchCircuit',
+    settings: {
+      BPM: 120,
+      START_SPEED: 0,
+      MIN_SPEED: 0,
+      MAX_SPEED: 889,            // 200 km/h
+      SPEED_TO_KMH: 180 / 800,   // same speedometer scale as Level 1
+      PX_PER_UNIT: 16,
+      TRACK_LENGTH: 24000,       // 1500 units
+      TIME_LIMIT: 100,
+      COLLISION_LIMIT: 2,
+      RESOURCE_CAP: 100,
+      // Tighter than Level 1 (0.12 / 0.24 s).
+      PERFECT_WINDOW: 0.080,
+      GOOD_WINDOW: 0.160,
+      COMBO_BREAK_MISSES: 2,
+      DRIFT_ZONE_BEFORE: 360,
+      DRIFT_ZONE_AFTER: 200,
+      DRIFT_STEER_GRACE: 0.15,
+      CORNER_WARNING: 2400,
+      // Bigger boosts so a careful player needs fewer (energy-costing) taps.
+      SPEED_PERFECT: 100,
+      SPEED_GOOD: 70,
+      SPEED_MISS: 20,
+      COAST: 25,
+      BAD_DRIFT_SPEED_LOSS: 70,
+      WOBBLE: 0,
+      // Saving energy means skipping beats: only pattern beats are mandatory.
+      REST_BEATS: true
+    },
+    layout: {
+      // Long straights between four sharp corners (340 px swings).
+      corners: [
+        { d: 2600, len: 700, to: 170 },    // right
+        { d: 8000, len: 650, to: -170 },   // left
+        { d: 12600, len: 700, to: 160 },   // right
+        { d: 17000, len: 650, to: -160 }   // left
+      ],
+      checkpoints: [],
+      // Switch pads: `side` is the lane of the correct pad (-1 left, 1 right);
+      // the other lane holds a decoy. Each switch opens the gate with the same index.
+      switches: [
+        { d: 4000, len: 560, side: -1, color: '#00e5ff', name: 'CYAN' },
+        { d: 10800, len: 560, side: 1, color: '#b14cff', name: 'PURPLE' },
+        { d: 18600, len: 560, side: -1, color: '#ff8a00', name: 'ORANGE' }
+      ],
+      gates: [5000, 11900, 19600],
+      // Alternating-beat sections: even beats = ACCELERATE, odd beats = DRIFT.
+      patterns: [
+        { d0: 5600, d1: 7600 },
+        { d0: 14200, d1: 16200 }
+      ],
+      // Obstacles give alternative lines (pass left or right) and never sit
+      // on switch pads, gates, pattern zones or corners.
+      obstacles: [
+        { d: 1200, u: 0, type: 'barrier' },          // pick a side
+        { d: 1900, u: -0.62, type: 'cone' },
+        { d: 1900, u: 0.62, type: 'cone' },          // thread the middle
+        { d: 9200, u: 0, type: 'cone' },             // split lanes: centre divider
+        { d: 9340, u: 0, type: 'cone' },
+        { d: 9480, u: 0, type: 'cone' },
+        { d: 9620, u: 0, type: 'cone' },
+        { d: 9760, u: 0, type: 'cone' },
+        { d: 13500, u: 0.5, type: 'barrier' },       // slalom
+        { d: 13900, u: -0.5, type: 'barrier' },
+        { d: 20800, u: 0, type: 'barrier' },
+        { d: 21700, u: -0.62, type: 'cone' },
+        { d: 21700, u: 0.62, type: 'cone' },
+        { d: 22700, u: 0, type: 'barrier' }
+      ]
+    }
+  }
+];
+
+/**
+ * Visual + musical identity for each level. Colours are used by the
+ * background, road and rumble strips; `music` drives the generated track.
+ */
+const THEMES = {
+  synth: {
+    name: 'SUNSET SYNTH',
+    bgTop: '#1a0b3a', bgBottom: '#0a0c2c',
+    grid: '177,76,255', stars: '255,190,255', city: '#2d1160', cityLight: '255,138,0',
+    road: '#1a1f4a', roadAlt: '#1e2556',
+    rumbleA: '#ff8a00', rumbleB: '#b14cff',
+    edge: '#00e5ff', accent: '#ff8a00', lane: '0,229,255',
+    music: { bass: [55, 55, 65.41, 49], arp: [440, 523, 659, 523, 440, 587, 698, 587], arpWave: 'triangle' }
+  },
+  cyber: {
+    name: 'CYBER GRID',
+    bgTop: '#02141f', bgBottom: '#050820',
+    grid: '0,229,255', stars: '140,255,255', city: '#06283a', cityLight: '255,62,165',
+    road: '#0e1832', roadAlt: '#111e3c',
+    rumbleA: '#ff3ea5', rumbleB: '#00e5ff',
+    edge: '#ff3ea5', accent: '#00e5ff', lane: '255,62,165',
+    music: { bass: [41.2, 41.2, 49, 55], arp: [330, 494, 659, 494, 370, 554, 740, 554], arpWave: 'square' }
+  }
+};
+
+function theme() {
+  return THEMES[currentLevel().theme] || THEMES.synth;
+}
+
+/** Load a level's settings into CFG (always starting from the defaults). */
+function applyLevel(index) {
+  Object.assign(CFG, BASE_CFG, LEVELS[index].settings);
+  game.levelIndex = index;
+}
+
+function currentLevel() {
+  return LEVELS[game.levelIndex];
+}
+
+const OBSTACLE_SIZE = {
+  cone: { hw: 12, hh: 12 },
+  barrier: { hw: 30, hh: 10 }
+};
+
+const HUD_HEIGHT = 58;
+
+/** Seconds per beat for the configured BPM. */
+function beatInterval() {
+  return 60 / CFG.BPM;
+}
+
+// ---------------------------------------------------------------------
+// Canvas setup (responsive, crisp on high-DPI screens)
+// ---------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let renderScale = 1;
+
+/** Fit the 960x600 logical canvas inside the window, keeping aspect ratio. */
+function resizeCanvas() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
+  const cssW = Math.max(1, Math.floor(W * scale));
+  const cssH = Math.max(1, Math.floor(H * scale));
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  renderScale = canvas.width / W;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ---------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Small deterministic PRNG so the track layout is identical on restart. */
+function mulberry32(seed) {
+  let a = seed;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Pseudo-random 0..1 from an integer (used for stable speed-line positions). */
+function hash01(i) {
+  const s = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+function roundRectPath(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+function formatTime(t) {
+  t = Math.max(0, t);
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  const cs = Math.floor((t * 100) % 100);
+  return `${m}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------
+// Track geometry
+// ---------------------------------------------------------------------
+/**
+ * Lateral offset of the road from screen centre at distance d.
+ * The road is mostly straight with marked corners: each corner smoothly
+ * moves the road from one side (c.from) to the other (c.to).
+ */
+function lateralOffset(d) {
+  const cs = game.corners;
+  if (!cs.length) return 0;
+  // Binary search for the last corner starting at or before d.
+  let lo = 0, hi = cs.length - 1, idx = -1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (cs[m].d <= d) { idx = m; lo = m + 1; } else hi = m - 1;
+  }
+  if (idx < 0) return cs[0].from;
+  const c = cs[idx];
+  if (d >= c.d + c.len) return c.to;
+  return lerp(c.from, c.to, smoothstep(c.d, c.d + c.len, d));
+}
+
+/** Screen X of the road centre at world distance d (corners + gentle wobble). */
+function roadCenter(d) {
+  const wobble = smoothstep(0, 900, d) * CFG.WOBBLE * Math.sin(d * 0.0023);
+  return W / 2 + lateralOffset(d) + wobble;
+}
+
+/** Sideways pixels the road moves per unit travelled (used by drift assist & walls). */
+function roadSlope(d) {
+  return (roadCenter(d + 5) - roadCenter(d - 5)) / 10;
+}
+
+/** Convert a world distance to a screen Y given the current camera distance. */
+function worldToScreenY(d) {
+  return CFG.PLAYER_Y - (d - game.dist);
+}
+
+// ---------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------
+const game = {
+  state: STATE.TITLE,
+  levelIndex: 0,
+  dist: 0,            // distance travelled (camera position)
+  speed: 0,
+  time: 0,            // elapsed race time (= max(0, songTime))
+  songTime: 0,        // rhythm clock in seconds; beat k happens at k * beatInterval()
+  score: 0,
+  crashes: 0,         // obstacle hits this race
+  checkpoints: [],    // { d, index, passed, clean }
+  switches: [],       // { d, len, side, color, name, index, gate, active, missed }
+  patterns: [],       // { d0, d1 } alternating ACCEL / DRIFT beat sections
+  energy: null,       // current energy, or null on levels without a resource cap
+  energyDelta: null,
+  energyEmptyWarned: false,
+  driftLatch: false,
+  collisionsSinceCheckpoint: 0,
+  loseReason: '',     // 'time' | 'crash'
+  tutorial: null,     // { index, startedAt } while a tutorial level runs
+  invuln: 0,
+  car: {
+    x: W / 2, vx: 0, angle: 0, drifting: false, driftDir: 0,
+    boost: 0, scraping: false, steer: 0,
+    wheelPhase: 0,      // tread animation offset (px)
+    steerVis: 0,        // smoothed steering for the front-wheel angle
+    braking: false
+  },
+  obstacles: [],
+  scenery: [],
+  corners: [],
+  particles: [],
+  messages: [],
+  shake: 0,
+  fxTimer: 0,
+  finishBonus: 0,
+  finalTime: 0,
+  clock: 0,           // always-running clock for UI animation
+
+  // Rhythm / scoring state
+  judged: new Map(),  // beat index -> 'perfect' | 'good' | 'miss'
+  nextJudgeBeat: 0,   // first beat not yet checked for a passive miss
+  combo: 0,
+  missStreak: 0,
+  lastJudge: null,    // { text, detail, color, t }
+  beatFlash: 0,       // 1 on a beat, decays — drives visual pulses
+  beatAccent: false,  // true when the last beat was a bar downbeat
+  pendingDrift: null, // drift press waiting for steering input
+  driftAssist: null,  // corner currently being carved by a good drift
+  instability: 0,     // 0..1, set by badly timed drifts
+  wallCooldown: 0,
+  stats: { perfect: 0, good: 0, miss: 0, drifts: 0, maxCombo: 0 },
+
+  // Presentation-only state (never affects gameplay rules).
+  fx: { flash: null, rings: [], miss: -9, laneShake: -9, comboBump: -9, comboPop: null, screech: 0 },
+  displayScore: 0,     // HUD score counts up toward the real score
+  scoreBump: -9,
+  stateChangedAt: 0,   // for screen transitions
+  prevState: 'TITLE',
+  confettiUntil: 0,
+  selectIndex: 0,      // highlighted card on the level select screen
+  results: {}          // best run per level this session: { score, time, maxCombo }
+};
+
+// ---------------------------------------------------------------------
+// Input state
+// ---------------------------------------------------------------------
+const keys = new Set();
+const mouse = { x: W / 2, y: H / 2, drift: false, active: false };
+
+/**
+ * Discrete rhythm actions (accelerate taps, drift presses) are queued with
+ * the exact song time they happened at, then judged once in the update.
+ */
+const inputQueue = [];
+let lastFrameNow = performance.now();
+
+const GAME_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD'
+]);
+const STEER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'KeyA', 'KeyD']);
+const ACCEL_KEYS = new Set(['ArrowUp', 'KeyW']);
+
+/** Merge keyboard and mouse into one control snapshot for this frame. */
+function readInput() {
+  const left = keys.has('ArrowLeft') || keys.has('KeyA');
+  const right = keys.has('ArrowRight') || keys.has('KeyD');
+  let steer = (right ? 1 : 0) - (left ? 1 : 0);
+
+  // Mouse steering: steer toward the pointer's X (only below the HUD bar).
+  // A small damping term on vx keeps the car from overshooting the pointer.
+  if (steer === 0 && mouse.active && mouse.y > HUD_HEIGHT + 6) {
+    const dx = mouse.x - game.car.x;
+    steer = Math.abs(dx) < 4 ? 0 : clamp((dx - game.car.vx * 0.12) / 70, -1, 1);
+  }
+
+  return {
+    steer,
+    brake: keys.has('ArrowDown') || keys.has('KeyS'),
+    drift: keys.has('Space') || mouse.drift
+  };
+}
+
+/** Song time at which a DOM event happened (sub-frame accurate). */
+function songTimeAtEvent(e) {
+  const now = performance.now();
+  let ts = e && e.timeStamp > 0 ? e.timeStamp : now;
+  if (Math.abs(ts - now) > 1000) ts = now; // guard against non-monotonic timestamps
+  return game.songTime + clamp((ts - lastFrameNow) / 1000, 0, 0.05);
+}
+
+function queueAction(type, e) {
+  if (game.state !== STATE.PLAYING) return;
+  inputQueue.push({ type, t: songTimeAtEvent(e) });
+}
+
+// ---------------------------------------------------------------------
+// Audio (Web Audio API — all sounds are synthesized, no files)
+// ---------------------------------------------------------------------
+const audio = {
+  ctx: null,
+  master: null,
+  noise: null,
+  muted: (() => { try { return localStorage.getItem('beatRacer.muted') === '1'; } catch (err) { return false; } })(),
+  nextHalf: 0,        // next half-beat index to schedule
+  scheduled: []       // { node, when } so future sounds can be cancelled on pause
+};
+
+/** Create/resume the AudioContext. Must be called from a user gesture. */
+function ensureAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!audio.ctx) {
+    audio.ctx = new AC();
+    audio.master = audio.ctx.createGain();
+    audio.master.gain.value = audio.muted ? 0 : 0.6;
+    audio.master.connect(audio.ctx.destination);
+    const len = Math.floor(audio.ctx.sampleRate * 0.4);
+    audio.noise = audio.ctx.createBuffer(1, len, audio.ctx.sampleRate);
+    const data = audio.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  }
+  if (audio.ctx.state === 'suspended') audio.ctx.resume();
+}
+
+function toggleMute() {
+  audio.muted = !audio.muted;
+  if (audio.master) audio.master.gain.value = audio.muted ? 0 : 0.6;
+  try { localStorage.setItem('beatRacer.muted', audio.muted ? '1' : '0'); } catch (err) { /* storage unavailable */ }
+}
+
+/** Oscillator voice with a fast attack and exponential decay. */
+function voice(type, freq, when, dur, vol, freqEnd) {
+  const c = audio.ctx;
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, when);
+  if (freqEnd) o.frequency.exponentialRampToValueAtTime(freqEnd, when + dur);
+  g.gain.setValueAtTime(0.0001, when);
+  g.gain.exponentialRampToValueAtTime(vol, when + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  o.connect(g);
+  g.connect(audio.master);
+  o.start(when);
+  o.stop(when + dur + 0.02);
+  return o;
+}
+
+/** Filtered noise burst (hi-hats, crashes, scrapes). */
+function noiseBurst(when, dur, vol, filterType, freq) {
+  const c = audio.ctx;
+  const s = c.createBufferSource();
+  s.buffer = audio.noise;
+  const f = c.createBiquadFilter();
+  f.type = filterType;
+  f.frequency.value = freq;
+  const g = c.createGain();
+  g.gain.setValueAtTime(vol, when);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  s.connect(f); f.connect(g); g.connect(audio.master);
+  s.start(when);
+  s.stop(when + dur + 0.02);
+  return s;
+}
+
+/**
+ * Background rhythm, generated per half-beat step h (even = on the beat,
+ * odd = off-beat). Each level theme has its own bass line and arpeggio;
+ * the kick always lands exactly on the judged beats.
+ */
+function playHalfStep(h, when) {
+  const nodes = [];
+  const music = theme().music;
+  if (h % 2 === 0) {
+    const k = h / 2;
+    if (k < -CFG.COUNTDOWN_BEATS) return nodes;
+    if (k < 0) {
+      nodes.push(voice('square', 880, when, 0.1, 0.16));            // countdown tick
+      return nodes;
+    }
+    if (k === 0) {
+      nodes.push(voice('square', 1318, when, 0.25, 0.14));          // GO
+      nodes.push(voice('square', 1760, when, 0.25, 0.1));
+    }
+    const accent = k % 4 === 0;
+    nodes.push(voice('sine', 150, when, 0.22, accent ? 1 : 0.75, 42)); // kick
+    if (accent) nodes.push(voice('square', 2200, when, 0.02, 0.06));    // downbeat click
+    if (k % 2 === 1) {                                                  // snare on 2 and 4
+      nodes.push(noiseBurst(when, 0.14, 0.22, 'bandpass', 1800));
+      nodes.push(voice('triangle', 190, when, 0.08, 0.12, 120));
+    }
+  } else if (h > 0) {
+    nodes.push(noiseBurst(when, 0.05, 0.14, 'highpass', 7000));     // hi-hat
+    const bar = Math.floor((h - 1) / 8);
+    nodes.push(voice('triangle', music.bass[bar % music.bass.length], when, 0.2, 0.32));
+    const arp = music.arp[Math.floor((h - 1) / 2) % music.arp.length];
+    nodes.push(voice(music.arpWave, arp, when, 0.16, 0.05));        // quiet arpeggio
+  }
+  return nodes;
+}
+
+/** Schedule beat sounds slightly ahead, mapped from the game's song clock. */
+function scheduleAudio() {
+  if (!audio.ctx || audio.ctx.state !== 'running') return;
+  const half = beatInterval() / 2;
+  const now = audio.ctx.currentTime;
+  // Compensate for output latency so sounds are heard on the beat.
+  const latency = Math.min((audio.ctx.outputLatency || 0) + (audio.ctx.baseLatency || 0), 0.1);
+  while (audio.nextHalf * half <= game.songTime + CFG.AUDIO_LOOKAHEAD) {
+    const h = audio.nextHalf++;
+    const when = now + (h * half - game.songTime) - latency;
+    if (when < now - 0.01) continue; // too late to play on time: skip it
+    for (const node of playHalfStep(h, Math.max(now, when))) {
+      audio.scheduled.push({ node, when });
+    }
+  }
+  audio.scheduled = audio.scheduled.filter(s => s.when > now - 1);
+}
+
+/** Cancel queued (not yet heard) beat sounds and rewind the scheduler. */
+function stopScheduledAudio() {
+  if (audio.ctx) {
+    const now = audio.ctx.currentTime;
+    for (const s of audio.scheduled) {
+      if (s.when > now - 0.001) {
+        try { s.node.stop(); } catch (err) { /* already stopped */ }
+      }
+    }
+  }
+  audio.scheduled = [];
+  audio.nextHalf = Math.floor(game.songTime / (beatInterval() / 2)) + 1;
+}
+
+/** Immediate feedback sound effects. */
+function sfx(type) {
+  if (!audio.ctx || audio.ctx.state !== 'running') return;
+  const t = audio.ctx.currentTime;
+  switch (type) {
+    case 'perfect':
+      voice('triangle', 1046, t, 0.12, 0.22);
+      voice('triangle', 1568, t + 0.04, 0.14, 0.18);
+      break;
+    case 'good':
+      voice('triangle', 880, t, 0.1, 0.18);
+      break;
+    case 'miss':
+      voice('sawtooth', 180, t, 0.15, 0.1, 90);
+      break;
+    case 'drift':
+      [784, 1046, 1318].forEach((f, i) => voice('triangle', f, t + i * 0.05, 0.12, 0.18));
+      break;
+    case 'badDrift':
+      voice('square', 140, t, 0.25, 0.12, 60);
+      break;
+    case 'wall':
+      noiseBurst(t, 0.12, 0.25, 'lowpass', 1500);
+      break;
+    case 'crash':
+      noiseBurst(t, 0.4, 0.5, 'lowpass', 800);
+      voice('sawtooth', 120, t, 0.3, 0.15, 40);
+      break;
+    case 'win':
+      [523, 659, 784, 1046].forEach((f, i) => voice('triangle', f, t + i * 0.09, 0.2, 0.2));
+      [523, 659, 784].forEach(f => voice('square', f * 2, t + 0.4, 0.5, 0.06));
+      break;
+    case 'victory':                                   // final victory fanfare
+      [392, 523, 659, 784, 659, 784, 1046].forEach((f, i) => voice('triangle', f, t + i * 0.11, 0.24, 0.22));
+      [523, 659, 784, 1046].forEach(f => voice('square', f, t + 0.8, 0.9, 0.05));
+      break;
+    case 'boost':                                     // acceleration whoosh
+      voice('sawtooth', 160, t, 0.18, 0.06, 520);
+      noiseBurst(t, 0.15, 0.08, 'highpass', 2500);
+      break;
+    case 'screech':                                   // drifting tyre squeal
+      noiseBurst(t, 0.12, 0.05, 'bandpass', 2600 + Math.random() * 600);
+      break;
+    case 'switch':                                    // switch activated
+      [659, 988, 1318, 1976].forEach((f, i) => voice('square', f, t + i * 0.04, 0.12, 0.08));
+      break;
+    case 'gate':                                      // gate sliding open
+      voice('sawtooth', 900, t + 0.1, 0.45, 0.07, 180);
+      noiseBurst(t + 0.1, 0.4, 0.1, 'bandpass', 900);
+      break;
+    case 'gateLocked':                                // locked gate buzz
+      voice('square', 90, t, 0.45, 0.14);
+      voice('square', 95, t, 0.45, 0.1);
+      break;
+    case 'combo':                                     // multiplier went up
+      [784, 988, 1175, 1568].forEach((f, i) => voice('triangle', f, t + i * 0.05, 0.1, 0.16));
+      break;
+    case 'ui':                                        // button click
+      voice('square', 1200, t, 0.04, 0.06, 900);
+      break;
+    case 'lose':
+      [392, 311, 262, 196].forEach((f, i) => voice('sawtooth', f, t + i * 0.12, 0.2, 0.1));
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Track generation (corners + obstacles + scenery)
+// ---------------------------------------------------------------------
+/**
+ * Build the current level's track. Levels with a fixed `layout` use it
+ * as-is; otherwise corners and obstacles are generated from the seed.
+ * Scenery is always seeded, so it is also identical on every restart.
+ */
+function generateTrack() {
+  const rng = mulberry32(CFG.SEED);
+  const layout = currentLevel().layout;
+
+  if (layout) {
+    let from = 0;
+    game.corners = layout.corners.map(c => {
+      const corner = { d: c.d, len: c.len, from, to: c.to, dir: Math.sign(c.to - from), judged: false, result: null };
+      from = c.to;
+      return corner;
+    });
+    game.obstacles = layout.obstacles.map(o => makeObstacle(o.d, o.u, o.type));
+    game.checkpoints = layout.checkpoints.map((d, i) => ({ d, index: i + 1, passed: false, clean: false }));
+    game.switches = (layout.switches || []).map((sw, i) => ({
+      ...sw, index: i + 1, active: false, missed: false, gate: layout.gates[i]
+    }));
+    game.patterns = (layout.patterns || []).map(pt => ({ ...pt }));
+  } else {
+    generateCornersAndObstacles(rng);
+    game.checkpoints = [];
+    game.switches = [];
+    game.patterns = [];
+  }
+  game.scenery = generateScenery(rng);
+}
+
+/** Seeded corners + obstacles (used by levels without a fixed layout). */
+function generateCornersAndObstacles(rng) {
+  // Corners: the road swings from one side of the screen to the other.
+  const corners = [];
+  let off = 0;
+  let d = 2200;
+  while (d < CFG.TRACK_LENGTH - 1800) {
+    const sign = off > 0 ? -1 : off < 0 ? 1 : (rng() < 0.5 ? -1 : 1);
+    const target = sign * (110 + rng() * 70);
+    const len = 800 + rng() * 300;
+    corners.push({ d, len, from: off, to: target, dir: Math.sign(target - off), judged: false, result: null });
+    off = target;
+    d += len + 1100 + rng() * 900;
+  }
+  game.corners = corners;
+
+  // Obstacles stay off the corners so the drift sections are fair.
+  const inCorner = x => corners.some(c => x > c.d - 450 && x < c.d + c.len + 250);
+  const obstacles = [];
+  d = 1000;
+  while (d < CFG.TRACK_LENGTH - 500) {
+    const u = (rng() * 2 - 1) * 0.72;   // lateral position: -1 left edge .. 1 right edge
+    const type = rng() < 0.6 ? 'cone' : 'barrier';
+    const pair = rng() < 0.3 && Math.abs(u) > 0.3;
+    const pd = d + rng() * 40;
+    const pu = clamp(-u + (rng() - 0.5) * 0.3, -0.75, 0.75);
+    if (!inCorner(d)) {
+      obstacles.push(makeObstacle(d, u, type));
+      // Sometimes add a second cone on the opposite side, leaving a gap in the middle.
+      if (pair) obstacles.push(makeObstacle(pd, pu, 'cone'));
+    }
+    d += 380 + rng() * 420;
+  }
+  game.obstacles = obstacles;
+}
+
+/** Seeded roadside scenery for the whole track length. */
+function generateScenery(rng) {
+  const scenery = [];
+  const types = ['tree', 'tree', 'building', 'tower'];
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 110) {
+    for (const side of [-1, 1]) {
+      if (rng() < 0.8) {
+        scenery.push({
+          d: s + rng() * 60,
+          side,
+          off: 40 + rng() * 170,
+          type: types[Math.floor(rng() * types.length)],
+          size: 14 + rng() * 16,
+          tint: rng()
+        });
+      }
+    }
+  }
+  // Street lamps at regular intervals right next to the rumble strips.
+  for (let s = -600; s < CFG.TRACK_LENGTH + 1200; s += 300) {
+    scenery.push({ d: s, side: -1, off: 10, type: 'lamp', size: 6, tint: 0 });
+    scenery.push({ d: s + 150, side: 1, off: 10, type: 'lamp', size: 6, tint: 0 });
+  }
+  return scenery;
+}
+
+function makeObstacle(d, u, type) {
+  return { d, u, type, hit: false, hitT: 0, flyDir: 1 };
+}
+
+// ---------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------
+/** Reset everything about the current race (car, score, speed, clocks, track). */
+function resetRace() {
+  generateTrack();
+  game.dist = 0;
+  game.speed = 0;
+  game.time = 0;
+  // Start half a beat before the first countdown tick.
+  game.songTime = -(CFG.COUNTDOWN_BEATS + 0.5) * beatInterval();
+  game.score = 0;
+  game.crashes = 0;
+  game.collisionsSinceCheckpoint = 0;
+  game.loseReason = '';
+  const steps = TUTORIALS[currentLevel().tutorial];
+  game.tutorial = steps ? { steps, index: 0, startedAt: null } : null;
+  game.energy = CFG.RESOURCE_CAP;   // null when the level has no energy system
+  game.energyDelta = null;          // { v, t } for the HUD's +/- readout
+  game.energyEmptyWarned = false;
+  game.driftLatch = false;          // true when the latest drift press was accepted
+  game.invuln = 0;
+  game.shake = 0;
+  game.fxTimer = 0;
+  game.finishBonus = 0;
+  game.finalTime = 0;
+  game.particles = [];
+  game.messages = [];
+  game.fx = { flash: null, rings: [], miss: -9, laneShake: -9, comboBump: -9, comboPop: null, screech: 0 };
+  game.displayScore = 0;
+  game.confettiUntil = 0;
+  game.judged = new Map();
+  game.nextJudgeBeat = 0;
+  game.combo = 0;
+  game.missStreak = 0;
+  game.lastJudge = null;
+  game.beatFlash = 0;
+  game.pendingDrift = null;
+  game.driftAssist = null;
+  game.instability = 0;
+  game.wallCooldown = 0;
+  game.stats = { perfect: 0, good: 0, miss: 0, drifts: 0, patternHits: 0, switches: 0, maxCombo: 0 };
+  inputQueue.length = 0;
+  Object.assign(game.car, {
+    x: roadCenter(0), vx: 0, angle: 0,
+    drifting: false, driftDir: 0, boost: 0, scraping: false, steer: 0,
+    wheelPhase: 0, steerVis: 0, braking: false
+  });
+  stopScheduledAudio();
+}
+
+/** Title screen "Start Game" begins at Level 1. */
+function startGame() {
+  startLevel(0);
+}
+
+/** Load a level's rules and track, then start racing it. */
+function startLevel(index) {
+  applyLevel(index);
+  restartRace();
+}
+
+/** From the Level Complete screen: go on to the next level. */
+function continueToNextLevel() {
+  if (game.levelIndex + 1 < LEVELS.length) startLevel(game.levelIndex + 1);
+}
+
+function hasNextLevel() {
+  return game.levelIndex + 1 < LEVELS.length;
+}
+
+/** Instant restart of the current level: works from PLAYING, PAUSED, WIN and LOSE. */
+function restartRace() {
+  ensureAudio();
+  resetRace();
+  game.state = STATE.PLAYING;
+}
+
+/** Pause freezes the song clock and silences the beat; resume continues seamlessly. */
+function togglePause() {
+  if (game.state === STATE.PLAYING) {
+    game.state = STATE.PAUSED;
+    mouse.drift = false;
+    inputQueue.length = 0;
+    stopScheduledAudio();
+    if (audio.ctx) audio.ctx.suspend();
+  } else if (game.state === STATE.PAUSED) {
+    game.state = STATE.PLAYING;
+    ensureAudio();
+  }
+}
+
+function goToTitle() {
+  applyLevel(0);
+  resetRace();
+  game.state = STATE.TITLE;
+}
+
+/** Obstacle hits still allowed before the next one loses the race. */
+function hitsLeft() {
+  return Math.max(0, CFG.COLLISION_LIMIT - game.crashes);
+}
+
+/** Seconds left on a timed level (null when the level has no timer). */
+function timeLeft() {
+  return CFG.TIME_LIMIT == null ? null : Math.max(0, CFG.TIME_LIMIT - game.time);
+}
+
+function winRace() {
+  game.state = STATE.WIN;
+  game.finalTime = game.time;
+  game.finishBonus = (CFG.TIME_LIMIT != null
+    ? Math.round(timeLeft() * 25)
+    : Math.max(0, Math.round(5000 - game.time * 40))) + hitsLeft() * 500;
+  game.score += game.finishBonus;
+  stopScheduledAudio();
+  recordResult();
+  const finalLevel = !hasNextLevel();
+  sfx(finalLevel ? 'victory' : 'win');
+  game.confettiUntil = game.clock + (finalLevel ? 4 : 2.5);
+  burst(game.car.x, CFG.PLAYER_Y - 40, 60, [COLORS.cyan, COLORS.purple, COLORS.orange, COLORS.white], 420, 'air');
+}
+
+/** Keep the best run per level (this session + saved best in localStorage). */
+function recordResult() {
+  const run = { score: Math.floor(game.score), time: game.finalTime, maxCombo: game.stats.maxCombo };
+  const prev = game.results[game.levelIndex];
+  if (!prev || run.score > prev.score) game.results[game.levelIndex] = run;
+  const best = loadBest();
+  const key = String(LEVELS[game.levelIndex].id);
+  if (!best[key] || run.score > best[key].score) {
+    best[key] = run;
+    try { localStorage.setItem('beatRacer.best.v1', JSON.stringify(best)); } catch (err) { /* storage unavailable */ }
+  }
+}
+
+function loadBest() {
+  try { return JSON.parse(localStorage.getItem('beatRacer.best.v1')) || {}; } catch (err) { return {}; }
+}
+
+/** Title-like screens where the attract-mode car drives itself. */
+function isMenuState() {
+  return game.state === STATE.TITLE || game.state === STATE.LEVEL_SELECT;
+}
+
+function openLevelSelect() {
+  if (!isMenuState()) goToTitle();
+  game.state = STATE.LEVEL_SELECT;
+}
+
+function loseRace(reason) {
+  game.loseReason = reason;
+  game.state = STATE.LOSE;
+  game.finalTime = game.time;
+  game.car.drifting = false;
+  stopScheduledAudio();
+  sfx('lose');
+  burst(game.car.x, CFG.PLAYER_Y, 50, [COLORS.orange, COLORS.hotOrange, '#ffd166'], 360, 'air');
+}
+
+// ---------------------------------------------------------------------
+// Rhythm judging & scoring
+// ---------------------------------------------------------------------
+/** Current score multiplier from the combo tiers. */
+function comboMultiplier() {
+  let mult = 1;
+  for (const tier of CFG.COMBO_TIERS) if (game.combo >= tier.combo) mult = tier.mult;
+  return mult;
+}
+
+/** Nearest beat to song time t and the signed offset from it (seconds). */
+function nearestBeat(t) {
+  const I = beatInterval();
+  const adj = t - CFG.INPUT_OFFSET;
+  const n = Math.round(adj / I);
+  return { n, off: adj - n * I };
+}
+
+/** Text for a timing offset; also records it for the HUD timing needle. */
+function timingDetail(off) {
+  game.fx.lastTap = { off, t: game.clock };
+  const ms = Math.round(Math.abs(off) * 1000);
+  if (ms <= 15) return 'ON BEAT';
+  return `${off < 0 ? 'EARLY' : 'LATE'} ${ms}ms`;
+}
+
+function setJudge(text, color, detail) {
+  game.lastJudge = { text, color, detail: detail || '', t: game.clock };
+}
+
+/** A successful action: combo up, multiplied points, optional speed gain. */
+function registerSuccess(label, basePoints, speedGain, color, detail, kind) {
+  const multBefore = comboMultiplier();
+  game.combo += 1;
+  game.missStreak = 0;
+  game.stats.maxCombo = Math.max(game.stats.maxCombo, game.combo);
+  if (label.startsWith('PERFECT')) game.stats.perfect++; else game.stats.good++;
+  const points = Math.round(basePoints * comboMultiplier());
+  game.score += points;
+  game.speed = clamp(game.speed + speedGain, CFG.MIN_SPEED, CFG.MAX_SPEED);
+  setJudge(label, color, detail);
+  pushMessage(`${label} +${points}`, color);
+  sfx(kind);
+  if (speedGain > 0) sfx('boost');
+  // Visual feedback: screen flash + ring burst (stronger for PERFECT).
+  const perfect = label.startsWith('PERFECT');
+  game.fx.flash = { color, t: game.clock, strength: perfect ? 0.22 : 0.12 };
+  game.fx.rings.push({ x: game.car.x, y: CFG.PLAYER_Y, color, t: game.clock, big: perfect });
+  game.fx.comboBump = game.clock;
+  const multAfter = comboMultiplier();
+  if (multAfter > multBefore) {
+    game.fx.comboPop = { mult: multAfter, t: game.clock };
+    sfx('combo');
+  }
+}
+
+/** A missed beat or action; repeated misses break the combo. */
+function registerMiss(label, detail, showFloating) {
+  game.stats.miss++;
+  game.missStreak += 1;
+  setJudge(label, COLORS.pink, detail);
+  game.fx.laneShake = game.clock;
+  if (showFloating) {
+    pushMessage(label, COLORS.pink);
+    game.fx.miss = game.clock; // red vignette warning
+  }
+  if (game.missStreak >= CFG.COMBO_BREAK_MISSES && game.combo > 0) {
+    game.combo = 0;
+    pushMessage('COMBO BREAK', COLORS.pink, game.car.x, CFG.PLAYER_Y - 110);
+  }
+}
+
+function breakCombo(label) {
+  game.fx.miss = game.clock;
+  game.fx.laneShake = game.clock;
+  if (game.combo > 0) pushMessage('COMBO BREAK', COLORS.pink, game.car.x, CFG.PLAYER_Y - 110);
+  game.combo = 0;
+  game.missStreak = 0;
+  setJudge(label, COLORS.pink, 'combo lost');
+}
+
+// ---------------------------------------------------------------------
+// Energy (resource cap) — only active when CFG.RESOURCE_CAP is a number
+// ---------------------------------------------------------------------
+function energyEnabled() {
+  return CFG.RESOURCE_CAP != null;
+}
+
+/** Spend energy (clamped at 0). Energy never regenerates on its own. */
+function spendEnergy(amount) {
+  if (!energyEnabled() || amount <= 0) return;
+  game.energy = Math.max(0, game.energy - amount);
+  game.energyDelta = { v: -amount, t: game.clock };
+  if (game.energy === 0 && !game.energyEmptyWarned) {
+    game.energyEmptyWarned = true;
+    pushMessage('ENERGY EMPTY', COLORS.pink, W / 2, H / 2 - 40, true, 1.4);
+  }
+}
+
+/** Refund energy from PERFECT actions, never above the cap. */
+function gainEnergy(amount) {
+  if (!energyEnabled() || amount <= 0) return;
+  game.energy = Math.min(CFG.RESOURCE_CAP, game.energy + amount);
+  game.energyDelta = { v: amount, t: game.clock };
+}
+
+/** True when an action can't be paid for (and shows why). */
+function outOfEnergy(action) {
+  if (!energyEnabled() || game.energy > 0) return false;
+  setJudge('NO ENERGY', COLORS.pink, `cannot ${action}`);
+  pushMessage('NO ENERGY', COLORS.pink);
+  sfx('miss');
+  return true;
+}
+
+// ---------------------------------------------------------------------
+// Rhythm patterns (alternating ACCEL / DRIFT beats)
+// ---------------------------------------------------------------------
+/** Pattern section containing world distance d, if any. */
+function patternAt(d) {
+  return game.patterns.find(pt => d >= pt.d0 && d <= pt.d1) || null;
+}
+
+/** Deterministic action for beat k inside a pattern: even = ACCEL, odd = DRIFT. */
+function patternActionForBeat(k) {
+  return k % 2 === 0 ? 'A' : 'D';
+}
+
+/** Action beat k requires, given where the car is now (null = free beat). */
+function requiredAction(k) {
+  return patternAt(game.dist) ? patternActionForBeat(k) : null;
+}
+
+/** Action beat k will require, projecting where the car will be at that beat. */
+function projectedAction(k) {
+  const dAtBeat = game.dist + game.speed * Math.max(0, k * beatInterval() - game.songTime);
+  return patternAt(dAtBeat) ? patternActionForBeat(k) : null;
+}
+
+/** Wrong action for a pattern beat (e.g. ACCEL on a DRIFT beat). */
+function wrongPatternAction(n, expected) {
+  const prev = game.judged.get(n);
+  if (!prev || prev === 'empty' || prev === 'rest') game.judged.set(n, 'miss');
+  registerMiss('WRONG ACTION', `this beat is ${expected === 'A' ? 'ACCEL ▲' : 'DRIFT ⟲'}`, true);
+  sfx('miss');
+}
+
+// ---------------------------------------------------------------------
+// Environmental switches & gates
+// ---------------------------------------------------------------------
+/** Screen X of a switch pad (correct lane, or the decoy lane). */
+function switchPadX(sw, decoy) {
+  const side = decoy ? -sw.side : sw.side;
+  return roadCenter(game.dist) + side * CFG.ROAD_HALF * 0.5;
+}
+
+const SWITCH_PAD_HALF = 70; // half-width of a pad in px
+
+/** The pad the car is on right now: { sw, decoy } or null. */
+function switchPadUnderCar() {
+  for (const sw of game.switches) {
+    if (game.dist < sw.d || game.dist > sw.d + sw.len) continue;
+    for (const decoy of [false, true]) {
+      if (Math.abs(game.car.x - switchPadX(sw, decoy)) <= SWITCH_PAD_HALF + 6) return { sw, decoy };
+    }
+  }
+  return null;
+}
+
+/** An acceleration tap on a pad: on-beat on the right pad opens its gate. */
+function handleSwitchTap(quality) {
+  const pad = switchPadUnderCar();
+  if (!pad || pad.sw.active) return;
+  if (pad.decoy) {
+    badSwitch(pad.sw, 'WRONG SWITCH', `use the ${pad.sw.name} pad`);
+  } else if (quality === 'perfect' || quality === 'good') {
+    activateSwitch(pad.sw);
+  } else {
+    badSwitch(pad.sw, 'OFF-BEAT SWITCH', 'tap ON the beat');
+  }
+}
+
+function activateSwitch(sw) {
+  sw.active = true;
+  sw.missed = false;
+  game.stats.switches++;
+  const bonus = Math.round(CFG.SWITCH_BONUS * comboMultiplier());
+  game.score += bonus;
+  pushMessage(`SWITCH ${sw.index} ON · GATE OPEN +${bonus}`, sw.color, W / 2, CFG.PLAYER_Y - 150);
+  game.beatFlash = 1;
+  sw.openedAt = game.clock;   // drives the gate-opening animation
+  game.fx.rings.push({ x: game.car.x, y: CFG.PLAYER_Y, color: sw.color, t: game.clock, big: true });
+  sfx('switch');
+  sfx('gate');
+}
+
+/** Incorrect activation: costs energy and breaks the combo. */
+function badSwitch(sw, label, detail) {
+  spendEnergy(CFG.SWITCH_ENERGY_PENALTY);
+  breakCombo(label);
+  game.lastJudge.detail = `${detail} · -${CFG.SWITCH_ENERGY_PENALTY} energy`;
+  pushMessage(`${label} -${CFG.SWITCH_ENERGY_PENALTY}⚡`, COLORS.pink, W / 2, CFG.PLAYER_Y - 150);
+  game.shake = Math.max(game.shake, 0.15);
+  sfx('badDrift');
+}
+
+/**
+ * Mark switches the car drove past without activating, and enforce gates:
+ * a locked gate sends the car back before its switch for another try.
+ */
+function checkSwitchesAndGates() {
+  for (const sw of game.switches) {
+    if (!sw.active && !sw.missed && game.dist > sw.d + sw.len) {
+      sw.missed = true;
+      pushMessage(`SWITCH ${sw.index} MISSED · GATE LOCKED`, COLORS.pink, W / 2, CFG.PLAYER_Y - 150);
+      sfx('miss');
+    }
+    if (!sw.active && game.dist >= sw.gate - 30) {
+      // Locked gate: bounce back before the switch and lose half the speed.
+      game.dist = sw.d - 600;
+      game.speed *= 0.5;
+      game.car.x = roadCenter(game.dist);
+      game.car.vx = 0;
+      game.pendingDrift = null;
+      game.driftAssist = null;
+      game.particles = [];
+      game.invuln = Math.max(game.invuln, 1);
+      game.shake = 0.4;
+      sw.missed = false;
+      breakCombo('GATE LOCKED');
+      pushMessage('GATE LOCKED', COLORS.pink, W / 2, H / 2 - 60, true, 1.2);
+      pushMessage(`Activate the ${sw.name} switch`, COLORS.white, W / 2, H / 2 + 10);
+      sfx('gateLocked');
+      return;
+    }
+    if (sw.active && !sw.passed && game.dist >= sw.gate) {
+      sw.passed = true;
+      sfx('boost'); // whoosh through the open gate
+    }
+  }
+}
+
+/** Judge one accelerate tap. Each beat can only be scored once. */
+function judgeAccel(t) {
+  const { n } = nearestBeat(t);
+  if (n < 0) return; // still in the countdown
+  if (outOfEnergy('accelerate')) return;
+  spendEnergy(CFG.ENERGY_ACCEL_COST);
+  const quality = judgeAccelTiming(t);
+  handleSwitchTap(quality);
+}
+
+/** Timing part of an acceleration tap. Returns 'perfect' | 'good' | 'miss'. */
+function judgeAccelTiming(t) {
+  const { n, off } = nearestBeat(t);
+  const a = Math.abs(off);
+
+  if (game.judged.get(n) === 'empty' || game.judged.get(n) === 'rest') {
+    // A late tap on a beat that already expired untapped: show it as a late
+    // MISS, but don't count the same beat as missed twice.
+    game.judged.set(n, 'miss');
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+    setJudge('MISS', COLORS.pink, timingDetail(off));
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return 'miss';
+  }
+
+  if (game.judged.has(n)) {
+    // Extra tap on a beat that was already used: no score, small slowdown.
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+    setJudge('MISS', COLORS.pink, 'extra tap');
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return 'miss';
+  }
+
+  const expected = requiredAction(n);
+  if (expected === 'D' && a <= CFG.GOOD_WINDOW) {
+    wrongPatternAction(n, expected);
+    return 'miss';
+  }
+
+  if (a <= CFG.PERFECT_WINDOW) {
+    game.judged.set(n, 'perfect');
+    game.car.boost = 0.35;
+    if (expected === 'A') game.stats.patternHits++;
+    registerSuccess('PERFECT', CFG.POINTS.ACCEL_PERFECT, CFG.SPEED_PERFECT, COLORS.gold, timingDetail(off), 'perfect');
+    gainEnergy(CFG.ENERGY_PERFECT_ACCEL);
+    return 'perfect';
+  }
+  if (a <= CFG.GOOD_WINDOW) {
+    game.judged.set(n, 'good');
+    game.car.boost = 0.2;
+    if (expected === 'A') game.stats.patternHits++;
+    registerSuccess('GOOD', CFG.POINTS.ACCEL_GOOD, CFG.SPEED_GOOD, COLORS.cyan, timingDetail(off), 'good');
+    return 'good';
+  }
+  game.judged.set(n, 'miss');
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.SPEED_MISS);
+  registerMiss('MISS', timingDetail(off), true);
+  sfx('miss');
+  return 'miss';
+}
+
+/** Corner whose drift-entry window contains the car right now. */
+function cornerInDriftZone() {
+  return game.corners.find(c =>
+    game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE && game.dist <= c.d + CFG.DRIFT_ZONE_AFTER) || null;
+}
+
+/** Corner whose whole span (entry zone through the curve) contains the car. */
+function cornerInSpan() {
+  return game.corners.find(c =>
+    game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE && game.dist <= c.d + c.len) || null;
+}
+
+/** Handle a drift press (Space / right mouse). */
+function judgeDrift(t, steer) {
+  if (game.songTime < 0) { game.driftLatch = true; return; } // countdown: nothing to judge yet
+
+  // Every drift costs energy; with none left the car simply won't drift.
+  if (outOfEnergy('drift')) { game.driftLatch = false; return; }
+  spendEnergy(CFG.ENERGY_DRIFT_COST);
+  game.driftLatch = true;
+
+  const span = cornerInSpan();
+  if (span && span.judged) return; // re-gripping inside a corner that was already judged
+
+  if (!span && patternAt(game.dist)) {
+    judgePatternDrift(t, steer);
+    return;
+  }
+
+  const corner = cornerInDriftZone();
+  if (!corner) {
+    badDrift('BAD DRIFT', 'no corner here');
+    return;
+  }
+  if (steer === 0) {
+    // Give the player a moment to add steering for the drift direction.
+    game.pendingDrift = { t, corner, expires: game.songTime + CFG.DRIFT_STEER_GRACE };
+    corner.judged = true;
+    return;
+  }
+  finalizeDrift(t, corner, Math.sign(steer));
+}
+
+/** A drift flick on a pattern beat (no corner needed, direction is free). */
+function judgePatternDrift(t, steer) {
+  const { n, off } = nearestBeat(t);
+  const a = Math.abs(off);
+  game.car.driftDir = Math.sign(steer) || Math.sign(game.car.vx) || 1;
+  const prev = game.judged.get(n);
+  if (prev && prev !== 'empty' && prev !== 'rest') {
+    setJudge('MISS', COLORS.pink, 'extra drift');
+    pushMessage('MISS', COLORS.pink);
+    sfx('miss');
+    return;
+  }
+  if (patternActionForBeat(n) === 'A' && a <= CFG.GOOD_WINDOW) {
+    wrongPatternAction(n, 'A');
+    return;
+  }
+  if (a <= CFG.PERFECT_WINDOW) {
+    game.judged.set(n, 'perfect');
+    game.stats.patternHits++;
+    registerSuccess('PERFECT DRIFT', CFG.POINTS.DRIFT_PERFECT, 0, COLORS.purple, timingDetail(off), 'drift');
+    gainEnergy(CFG.ENERGY_PERFECT_DRIFT);
+  } else if (a <= CFG.GOOD_WINDOW) {
+    game.judged.set(n, 'good');
+    game.stats.patternHits++;
+    registerSuccess('GOOD DRIFT', CFG.POINTS.DRIFT_GOOD, 0, COLORS.purple, timingDetail(off), 'drift');
+  } else {
+    game.judged.set(n, 'miss');
+    registerMiss('MISS', timingDetail(off), true);
+    sfx('miss');
+  }
+}
+
+/** Resolve a drift once its direction is known. */
+function finalizeDrift(t, corner, dir) {
+  corner.judged = true;
+  game.pendingDrift = null;
+  game.car.driftDir = dir || game.car.driftDir || 1;
+  if (dir !== corner.dir) {
+    corner.result = 'miss';
+    badDrift('WRONG WAY', `steer ${corner.dir < 0 ? 'LEFT' : 'RIGHT'}`);
+    return;
+  }
+  const { off } = nearestBeat(t);
+  const a = Math.abs(off);
+  if (a <= CFG.PERFECT_WINDOW) {
+    corner.result = 'perfect';
+    game.driftAssist = corner;
+    game.stats.drifts++;
+    registerSuccess('PERFECT DRIFT', CFG.POINTS.DRIFT_PERFECT, 0, COLORS.purple, timingDetail(off), 'drift');
+    gainEnergy(CFG.ENERGY_PERFECT_DRIFT);
+  } else if (a <= CFG.GOOD_WINDOW) {
+    corner.result = 'good';
+    game.driftAssist = corner;
+    game.stats.drifts++;
+    registerSuccess('GOOD DRIFT', CFG.POINTS.DRIFT_GOOD, 0, COLORS.purple, timingDetail(off), 'drift');
+  } else {
+    corner.result = 'miss';
+    badDrift('OFF-BEAT DRIFT', timingDetail(off));
+  }
+}
+
+/** Wait (briefly) for steering after a drift press with no direction. */
+function resolvePendingDrift(input) {
+  const p = game.pendingDrift;
+  if (!p) return;
+  if (input.steer !== 0) finalizeDrift(p.t, p.corner, Math.sign(input.steer));
+  else if (game.songTime > p.expires) finalizeDrift(p.t, p.corner, 0);
+}
+
+/** Incorrect drift: lose speed, become unstable, count as a miss. */
+function badDrift(label, detail) {
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.BAD_DRIFT_SPEED_LOSS);
+  game.instability = Math.min(1, game.instability + CFG.BAD_DRIFT_INSTABILITY);
+  registerMiss(label, detail, true);
+  sfx('badDrift');
+}
+
+/** Process queued rhythm inputs in the order they happened. */
+function processQueuedInputs(input) {
+  inputQueue.sort((a, b) => a.t - b.t);
+  for (const ev of inputQueue) {
+    if (ev.type === 'accel') judgeAccel(ev.t);
+    else if (ev.type === 'drift') judgeDrift(ev.t, input.steer);
+  }
+  inputQueue.length = 0;
+}
+
+/** Beats whose GOOD window has fully passed with no tap count as misses. */
+function checkMissedBeats() {
+  const I = beatInterval();
+  while (game.nextJudgeBeat * I + CFG.INPUT_OFFSET + CFG.GOOD_WINDOW < game.songTime) {
+    const k = game.nextJudgeBeat++;
+    if (!game.judged.has(k) && CFG.REST_BEATS && !requiredAction(k)) {
+      game.judged.set(k, 'rest');  // optional beat left alone to save energy
+    } else if (!game.judged.has(k)) {
+      game.judged.set(k, 'empty'); // missed with no tap at all
+      registerMiss('MISS', 'no tap', false);
+    }
+    game.judged.delete(k - 8); // keep the map small
+  }
+}
+
+/** Corners passed without any drift attempt count as a miss. */
+function checkMissedCorners() {
+  for (const c of game.corners) {
+    if (c.judged || game.dist <= c.d + CFG.DRIFT_ZONE_AFTER) continue;
+    c.judged = true;
+    c.result = 'miss';
+    registerMiss('MISSED CORNER', 'drift on the beat', true);
+  }
+}
+
+/** Called once each time the song clock crosses beat k. */
+function onBeat(k) {
+  game.beatFlash = 1;
+  game.beatAccent = k >= 0 && k % 4 === 0;
+  if (k < 0 && k >= -CFG.COUNTDOWN_BEATS) {
+    pushMessage(String(-k), COLORS.white, W / 2, H / 2 - 60, true, 0.5);
+  } else if (k === 0) {
+    pushMessage('GO!', COLORS.cyan, W / 2, H / 2 - 60, true, 0.8);
+    game.speed = CFG.START_SPEED;
+  }
+}
+
+/** Award checkpoint bonuses as the car crosses each checkpoint line. */
+function checkCheckpoints() {
+  for (const cp of game.checkpoints) {
+    if (cp.passed || game.dist < cp.d) continue;
+    cp.passed = true;
+    cp.clean = game.collisionsSinceCheckpoint === 0;
+    game.collisionsSinceCheckpoint = 0;
+    if (cp.clean) {
+      const bonus = Math.round(CFG.CHECKPOINT_BONUS * comboMultiplier());
+      game.score += bonus;
+      pushMessage(`CHECKPOINT ${cp.index} · CLEAN +${bonus}`, COLORS.cyan, W / 2, CFG.PLAYER_Y - 150);
+      sfx('drift');
+    } else {
+      pushMessage(`CHECKPOINT ${cp.index}`, COLORS.white, W / 2, CFG.PLAYER_Y - 150);
+      sfx('good');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Tutorial (levels with `tutorial: true`)
+// ---------------------------------------------------------------------
+/** Next corner the player hasn't finished yet. */
+function upcomingCorner() {
+  return game.corners.find(c => game.dist < c.d + c.len) || null;
+}
+
+/**
+ * Tutorial steps, shown one at a time. `start` says when a step may appear;
+ * `end` (given the seconds it has been visible) says when it is done.
+ */
+const TUTORIAL_STEPS = [
+  {
+    text: 'Press W or UP near the beat to accelerate.',
+    sub: 'Tap when the markers in the beat lane meet the ring at the bottom.',
+    start: () => game.songTime >= -CFG.COUNTDOWN_BEATS * beatInterval(),
+    end: age => (age > 4 && game.stats.perfect + game.stats.good >= 3) || age > 12 || cornerIsNear()
+  },
+  {
+    text: 'Perfect timing increases your speed and score.',
+    sub: 'PERFECT = big boost. GOOD = smaller boost. MISS = you slow down.',
+    start: () => true,
+    end: age => age > 4.5 || cornerIsNear()
+  },
+  {
+    text: 'Press SPACE near the corner to begin drifting.',
+    sub: 'Orange chevrons mark the drift zone. Press SPACE on a beat inside it.',
+    start: () => cornerIsNear(),
+    end: age => {
+      const c = upcomingCorner();
+      return !c || c.judged || game.dist >= c.d - CFG.DRIFT_ZONE_BEFORE - 60 || age > 10;
+    }
+  },
+  {
+    text: 'Steer in the direction of the corner while drifting.',
+    sub: 'Hold SPACE and the arrow key the chevrons point to until the road straightens.',
+    start: () => true,
+    end: age => {
+      const c = game.corners[0];
+      return (c && game.dist > c.d + c.len) || age > 8;
+    }
+  },
+  {
+    text: 'Stay on the track and maintain your combo.',
+    sub: 'Walls and cones break your combo. Clean checkpoints give bonus points.',
+    start: () => true,
+    end: age => age > 4.5
+  },
+  {
+    text: 'Reach the finish line before the timer expires.',
+    sub: 'Keep tapping on the beat. Watch TIME LEFT at the top of the screen.',
+    start: () => game.checkpoints.length < 2 || game.checkpoints[1].passed,
+    end: age => age > 5
+  }
+];
+
+/** Level 2 tips: energy, switches and alternating patterns. */
+const SWITCH_CIRCUIT_STEPS = [
+  {
+    text: 'ENERGY is limited: each tap costs 2, each drift costs 5.',
+    sub: 'PERFECT taps refund 1, PERFECT drifts refund 2. It never refills by itself.',
+    start: () => game.songTime >= -CFG.COUNTDOWN_BEATS * beatInterval(),
+    end: age => age > 6.5
+  },
+  {
+    text: 'Drive onto the glowing SWITCH pad and tap ON THE BEAT.',
+    sub: 'Wrong pad or off-beat taps cost energy. Locked gates send you back.',
+    start: () => game.switches.length > 0 && game.dist > game.switches[0].d - 2200,
+    end: age => {
+      const sw = game.switches[0];
+      return sw.active || game.dist > sw.d + sw.len || age > 10;
+    }
+  },
+  {
+    text: 'PATTERN: ▲ = tap W, ⟲ = tap SPACE, one action per beat.',
+    sub: 'Follow the pattern bar above and the icons in the beat lane.',
+    start: () => game.patterns.length > 0 && game.dist > game.patterns[0].d0 - 1800,
+    end: age => game.dist > game.patterns[0].d0 + 900 || age > 9
+  }
+];
+
+/** Tutorial step lists, referenced by name from LEVELS. */
+const TUTORIALS = {
+  rhythmRoad: TUTORIAL_STEPS,
+  switchCircuit: SWITCH_CIRCUIT_STEPS
+};
+
+function cornerIsNear() {
+  const c = upcomingCorner();
+  return !!c && !c.judged && c.d - CFG.DRIFT_ZONE_BEFORE - game.dist < CFG.CORNER_WARNING;
+}
+
+/** Advance the tutorial: start the current step when allowed, end it when done. */
+function updateTutorial() {
+  const tut = game.tutorial;
+  if (!tut || tut.index >= tut.steps.length) return;
+  const step = tut.steps[tut.index];
+  if (tut.startedAt === null) {
+    if (step.start()) tut.startedAt = game.songTime;
+    return;
+  }
+  if (step.end(game.songTime - tut.startedAt)) {
+    tut.index += 1;
+    tut.startedAt = null;
+    updateTutorial(); // let the next step start immediately if it can
+  }
+}
+
+// ---------------------------------------------------------------------
+// Particles & floating messages
+// ---------------------------------------------------------------------
+/**
+ * Add a particle. `scroll` particles are stuck to the road surface and
+ * move down the screen with the car's speed (skid marks, smoke).
+ */
+function addParticle(p) {
+  if (game.particles.length > 600) game.particles.shift();
+  game.particles.push(Object.assign({ vx: 0, vy: 0, size: 3, scroll: 1, layer: 'air', rot: 0, vr: 0 }, p, { max: p.life }));
+}
+
+function burst(x, y, count, colors, power, layer) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = power * (0.3 + Math.random() * 0.7);
+    addParticle({
+      type: 'debris', x, y,
+      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: 0.5 + Math.random() * 0.6,
+      size: 2 + Math.random() * 4,
+      color: colors[i % colors.length],
+      vr: (Math.random() - 0.5) * 20,
+      scroll: 0.5, layer
+    });
+  }
+}
+
+/** Floating text. Small messages stack so simultaneous feedback stays readable. */
+function pushMessage(text, color, x = game.car.x, y = CFG.PLAYER_Y - 70, big = false, life) {
+  if (!big) {
+    const recent = game.messages.filter(m => !m.big && m.t < 0.5).length;
+    y -= (recent % 3) * 32;
+  }
+  game.messages.push({ text, color, x, y, t: 0, life: life || (big ? 1.0 : 0.9), big });
+}
+
+/** Rotate a car-local point into screen space (for wheel/exhaust emitters). */
+function carPoint(lx, ly) {
+  const c = Math.cos(game.car.angle), s = Math.sin(game.car.angle);
+  return { x: game.car.x + lx * c - ly * s, y: CFG.PLAYER_Y + lx * s + ly * c };
+}
+
+function updateParticles(dt) {
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += (p.vy + game.speed * p.scroll) * dt;
+    if (!p.confetti) {
+      p.vx *= Math.exp(-3 * dt);
+      p.vy *= Math.exp(-3 * dt);
+    } else {
+      p.vx = Math.sin(game.clock * 3 + p.rot) * 40;   // gentle sway
+    }
+    p.rot += p.vr * dt;
+    if (p.type === 'smoke') p.size += 26 * dt;
+  }
+  game.particles = game.particles.filter(p => p.life > 0 && p.y < H + 60);
+
+  for (const m of game.messages) m.t += dt;
+  game.messages = game.messages.filter(m => m.t < m.life);
+}
+
+/** Spawn drift smoke, skid marks and wall sparks at a fixed rate. */
+function emitCarEffects(dt) {
+  game.fxTimer += dt;
+  if (game.fxTimer < 1 / 60) return;
+  game.fxTimer = 0;
+  const car = game.car;
+
+  if (car.drifting && game.state === STATE.PLAYING) {
+    // Tyre squeal while sliding (short bursts, stops as soon as the drift ends).
+    game.fx.screech -= 1 / 60;
+    if (game.fx.screech <= 0) { sfx('screech'); game.fx.screech = 0.11; }
+  }
+  if (car.drifting) {
+    const carving = !!game.driftAssist;
+    if (carving && Math.random() < 0.5) {
+      const w = carPoint((Math.random() < 0.5 ? -1 : 1) * 15, 24);
+      addParticle({
+        type: 'spark', x: w.x, y: w.y, vx: (Math.random() - 0.5) * 120, vy: 60 + Math.random() * 80,
+        life: 0.4, size: 2, color: Math.random() < 0.5 ? COLORS.purple : COLORS.cyan, scroll: 0.7
+      });
+    }
+    for (const side of [-1, 1]) {
+      const w = carPoint(side * 13, 22);
+      addParticle({
+        type: 'skid', x: w.x, y: w.y, life: 1.6, size: 5,
+        color: carving ? 'rgba(177,76,255,0.55)' : 'rgba(8,8,20,0.75)', layer: 'ground'
+      });
+      addParticle({
+        type: 'smoke', x: w.x, y: w.y + 6,
+        vx: (Math.random() - 0.5) * 60 - car.vx * 0.2, vy: 30 + Math.random() * 40,
+        life: 0.6, size: 6, color: 'rgba(200,170,255,0.35)', scroll: 0.6, layer: 'ground'
+      });
+    }
+  }
+
+  if (car.scraping && game.speed > 40) {
+    const side = car.x < roadCenter(game.dist) ? -1 : 1;
+    for (let i = 0; i < 3; i++) {
+      addParticle({
+        type: 'spark', x: car.x + side * CFG.CAR_HW, y: CFG.PLAYER_Y + (Math.random() - 0.5) * 40,
+        vx: side * (80 + Math.random() * 160), vy: (Math.random() - 0.5) * 120,
+        life: 0.35, size: 2, color: Math.random() < 0.5 ? COLORS.orange : '#ffe28a', scroll: 0.8
+      });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------
+/** Top-level update; dispatches on the current state. */
+function update(dt) {
+  game.clock += dt;
+  game.shake = Math.max(0, game.shake - dt);
+
+  switch (game.state) {
+    case STATE.TITLE:
+    case STATE.LEVEL_SELECT:
+      updateTitle(dt);
+      break;
+    case STATE.PLAYING:
+      updatePlaying(dt);
+      break;
+    case STATE.PAUSED:
+      return; // world and song clock fully frozen
+    case STATE.WIN:
+    case STATE.LOSE:
+      updateAftermath(dt);
+      break;
+  }
+
+  game.beatFlash *= Math.exp(-6 * dt);
+  if (game.score > game.displayScore + 0.5 && game.score - game.displayScore > 20 && game.clock - game.scoreBump > 0.2) game.scoreBump = game.clock;
+  game.displayScore = game.score < game.displayScore ? game.score : lerp(game.displayScore, game.score, 1 - Math.exp(-10 * dt));
+  game.car.wheelPhase += game.speed * dt * 0.25;
+  game.car.steerVis = lerp(game.car.steerVis, game.state === STATE.PLAYING ? game.car.steer : 0, 1 - Math.exp(-12 * dt));
+  for (const o of game.obstacles) if (o.hit) o.hitT += dt;
+  updateParticles(dt);
+}
+
+/** Attract mode behind the title screen: the car auto-drives the track. */
+function updateTitle(dt) {
+  game.speed = 280;
+  game.dist += game.speed * dt;
+  if (game.dist > CFG.TRACK_LENGTH - 2000) game.dist = 0;
+  const target = roadCenter(game.dist + 80);
+  const prev = game.car.x;
+  game.car.x = lerp(game.car.x, target, 1 - Math.exp(-3 * dt));
+  game.car.angle = lerp(game.car.angle, clamp((game.car.x - prev) / Math.max(dt, 1e-3) / 900, -0.4, 0.4), 1 - Math.exp(-8 * dt));
+  // Silent visual pulse at the configured tempo.
+  const I = beatInterval();
+  if (Math.floor(game.clock / I) !== Math.floor((game.clock - dt) / I)) game.beatFlash = 1;
+}
+
+/** Core loop while racing: rhythm clock, judging, physics, collisions. */
+function updatePlaying(dt) {
+  const car = game.car;
+  const I = beatInterval();
+
+  // --- Rhythm clock (advances by frame delta only while PLAYING) ---
+  const prevSong = game.songTime;
+  game.songTime += dt;
+  for (let k = Math.floor(prevSong / I) + 1; k <= Math.floor(game.songTime / I); k++) onBeat(k);
+  game.time = Math.max(0, game.songTime);
+  scheduleAudio();
+
+  const input = readInput();
+  car.steer = input.steer;
+  car.braking = input.brake;
+  processQueuedInputs(input);
+  resolvePendingDrift(input);
+  updateTutorial();
+
+  if (game.songTime < 0) return; // countdown: the car waits on the grid
+
+  // Timed levels: lose when the clock runs out.
+  if (CFG.TIME_LIMIT != null && game.time >= CFG.TIME_LIMIT) {
+    game.time = CFG.TIME_LIMIT;
+    pushMessage('TIME UP!', COLORS.pink, W / 2, H / 2 - 60, true, 1.2);
+    loseRace('time');
+    return;
+  }
+
+  checkMissedBeats();
+  checkMissedCorners();
+
+  // --- Forward speed: gained only from on-beat taps, slowly decays ---
+  // With the energy tank empty the engine is off and the car coasts down fast.
+  const engineOff = energyEnabled() && game.energy <= 0;
+  game.speed -= CFG.COAST * (engineOff ? CFG.ENGINE_OFF_COAST : 1) * dt;
+  if (input.brake) game.speed -= CFG.BRAKE * dt;
+
+  const wasDrifting = car.drifting;
+  car.drifting = input.drift && game.driftLatch && game.speed > 120;
+  if (car.drifting && !wasDrifting && !car.driftDir) {
+    car.driftDir = Math.sign(input.steer) || Math.sign(car.vx) || 1;
+  }
+  if (!car.drifting) car.driftDir = 0;
+
+  // A well-timed drift carves the corner while Space is held.
+  const assist = game.driftAssist;
+  const assisting = assist && car.drifting && car.driftDir === assist.dir && game.dist < assist.d + assist.len + 80;
+  if (!assisting) game.driftAssist = null;
+  if (car.drifting && !assisting) game.speed -= CFG.DRIFT_DRAG * dt;
+  game.speed = clamp(game.speed, CFG.MIN_SPEED, CFG.MAX_SPEED);
+
+  // --- Lateral (steering) movement ---
+  const speedFactor = 0.3 + 0.7 * Math.min(1, game.speed / (CFG.MAX_SPEED * 0.55));
+  let steer = input.steer;
+  // Drift direction is locked: counter-steering only partly works, so the
+  // car cannot snap to the other direction instantly.
+  if (car.drifting && steer !== 0 && Math.sign(steer) !== car.driftDir) steer *= CFG.COUNTER_STEER;
+  const steerAccel = (car.drifting ? CFG.STEER_ACCEL_DRIFT : CFG.STEER_ACCEL) * speedFactor;
+  car.vx += steer * steerAccel * dt;
+  const grip = (car.drifting ? CFG.GRIP_DRIFT : CFG.GRIP) * (1 - 0.6 * game.instability);
+  car.vx *= Math.exp(-grip * dt);
+  if (game.instability > 0) car.vx += Math.sin(game.clock * 11) * game.instability * 900 * dt;
+  if (assisting) {
+    const target = roadSlope(game.dist) * game.speed + steer * 120;
+    car.vx = lerp(car.vx, target, 1 - Math.exp(-6 * dt));
+  }
+  const maxLat = (car.drifting ? CFG.MAX_LAT_DRIFT : CFG.MAX_LAT) * speedFactor * (assisting ? 1.3 : 1);
+  car.vx = clamp(car.vx, -maxLat, maxLat);
+  car.x += car.vx * dt;
+
+  // --- Keep the car on the track (walls at the road edges) ---
+  const relVx = car.vx - roadSlope(game.dist) * game.speed;
+  constrainCarToRoad();
+  if (car.scraping) {
+    game.speed = Math.max(CFG.MIN_SPEED, game.speed - CFG.WALL_DRAG * dt);
+    if (Math.abs(relVx) > CFG.WALL_IMPACT_SPEED && game.wallCooldown <= 0) wallImpact();
+  }
+
+  // --- Visual body angle (eased, never instant) ---
+  const steerTilt = (car.vx / CFG.MAX_LAT_DRIFT) * 0.45;
+  const driftTilt = car.drifting ? car.driftDir * 0.38 : 0;
+  const wobble = game.instability * 0.25 * Math.sin(game.clock * 13);
+  car.angle = lerp(car.angle, steerTilt + driftTilt + wobble, 1 - Math.exp(-8 * dt));
+
+  // --- Advance along the track ---
+  game.dist += game.speed * dt;
+
+  game.instability = Math.max(0, game.instability - CFG.INSTABILITY_DECAY * dt);
+  game.invuln = Math.max(0, game.invuln - dt);
+  game.wallCooldown = Math.max(0, game.wallCooldown - dt);
+  car.boost = Math.max(0, car.boost - dt);
+  emitCarEffects(dt);
+
+  checkObstacleCollisions();
+  if (game.state !== STATE.PLAYING) return;
+
+  checkCheckpoints();
+  checkSwitchesAndGates();
+  if (game.dist >= CFG.TRACK_LENGTH && game.switches.every(sw => sw.active)) {
+    winRace();
+    return;
+  }
+
+  // Out of energy and stalled before the finish line.
+  if (engineOff && game.speed < CFG.STALL_SPEED) {
+    pushMessage('OUT OF ENERGY', COLORS.pink, W / 2, H / 2 - 60, true, 1.4);
+    loseRace('energy');
+  }
+}
+
+/** After WIN/LOSE the car coasts to a stop while the overlay is shown. */
+function updateAftermath(dt) {
+  const car = game.car;
+  game.speed *= Math.exp(-(game.state === STATE.WIN ? 1.2 : 4) * dt);
+  game.dist += game.speed * dt;
+  car.vx *= Math.exp(-5 * dt);
+  car.x += car.vx * dt;
+  car.drifting = false;
+  car.boost = 0;
+  constrainCarToRoad();
+  car.scraping = false;
+  car.angle = lerp(car.angle, 0, 1 - Math.exp(-4 * dt));
+
+  const since = game.clock - game.stateChangedAt;
+  if (game.state === STATE.WIN && game.clock < game.confettiUntil && Math.random() < 0.6) {
+    // Victory confetti for a few seconds, then it stops by itself.
+    addParticle({
+      type: 'debris', x: Math.random() * W, y: -10, vx: (Math.random() - 0.5) * 60, vy: 140 + Math.random() * 120,
+      life: 3, size: 4 + Math.random() * 4, scroll: 0, vr: (Math.random() - 0.5) * 12, layer: 'air',
+      color: [COLORS.cyan, COLORS.gold, COLORS.purple, COLORS.pink, COLORS.white][Math.floor(Math.random() * 5)],
+      confetti: true
+    });
+  } else if (game.state === STATE.LOSE && since < 2 && Math.random() < 0.4) {
+    // A little smoke from the beaten-up car, for two seconds only.
+    addParticle({
+      type: 'smoke', x: car.x + (Math.random() - 0.5) * 16, y: CFG.PLAYER_Y + 10,
+      vx: (Math.random() - 0.5) * 20, vy: -30 - Math.random() * 30, life: 1.2, size: 6,
+      color: 'rgba(90,90,110,0.5)', scroll: 0, layer: 'air'
+    });
+  }
+}
+
+/** Clamp the car between the road walls at its current row. */
+function constrainCarToRoad() {
+  const car = game.car;
+  const cx = roadCenter(game.dist);
+  const minX = cx - CFG.ROAD_HALF + CFG.CAR_HW + 2;
+  const maxX = cx + CFG.ROAD_HALF - CFG.CAR_HW - 2;
+  car.scraping = false;
+  if (car.x < minX) {
+    car.x = minX;
+    if (car.vx < 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  } else if (car.x > maxX) {
+    car.x = maxX;
+    if (car.vx > 0) car.vx = -car.vx * 0.25;
+    car.scraping = true;
+  }
+}
+
+/** Slamming into a wall: speed loss and combo break (no hull damage). */
+function wallImpact() {
+  game.wallCooldown = 0.8;
+  game.collisionsSinceCheckpoint += 1; // spoils the clean-checkpoint bonus
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed * 0.85);
+  game.shake = Math.max(game.shake, 0.2);
+  breakCombo('WALL HIT');
+  pushMessage('WALL!', COLORS.orange);
+  sfx('wall');
+}
+
+/** AABB test between the car and nearby obstacles. */
+function checkObstacleCollisions() {
+  const car = game.car;
+  for (const o of game.obstacles) {
+    if (o.hit) continue;
+    const dy = o.d - game.dist;
+    if (dy < -60 || dy > 60) continue;
+    const ox = roadCenter(o.d) + o.u * CFG.ROAD_HALF;
+    const oy = CFG.PLAYER_Y - dy;
+    const s = OBSTACLE_SIZE[o.type];
+    if (Math.abs(ox - car.x) < s.hw + CFG.CAR_HW - 3 && Math.abs(oy - CFG.PLAYER_Y) < s.hh + CFG.CAR_HH - 4) {
+      o.hit = true;
+      o.flyDir = ox < car.x ? -1 : 1;
+      burst(ox, oy, 14, [COLORS.orange, COLORS.white, COLORS.hotOrange], 260, 'air');
+      if (game.invuln <= 0) {
+        crash(o.flyDir);
+        if (game.state !== STATE.PLAYING) return;
+      }
+    }
+  }
+}
+
+/** Obstacle crash: speed loss, combo break; LOSE once the collision limit is exceeded. */
+function crash(dir) {
+  game.crashes += 1;
+  game.collisionsSinceCheckpoint += 1;
+  game.speed = Math.max(CFG.MIN_SPEED, game.speed * 0.5);
+  game.car.vx -= dir * 180;
+  game.invuln = CFG.INVULN_TIME;
+  game.shake = 0.45;
+  game.score = Math.max(0, game.score - CFG.CRASH_PENALTY);
+  breakCombo('CRASH');
+  pushMessage(`CRASH! -${CFG.CRASH_PENALTY}`, COLORS.pink);
+  sfx('crash');
+  if (game.crashes > CFG.COLLISION_LIMIT) loseRace('crash');
+}
+
+// ---------------------------------------------------------------------
+// Rendering — world
+// ---------------------------------------------------------------------
+/** Dark-blue ground with a scrolling neon grid. */
+function drawBackground() {
+  const th = theme();
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, th.bgTop);
+  g.addColorStop(1, th.bgBottom);
+  ctx.fillStyle = g;
+  ctx.fillRect(-30, -30, W + 60, H + 60);
+
+  // Parallax layer 1 (slowest): twinkling star dust.
+  ctx.save();
+  for (let i = 0; i < 70; i++) {
+    const x = hash01(i * 3.1) * W;
+    const y = ((hash01(i * 7.7) * (H + 40) + game.dist * 0.12) % (H + 40)) - 20;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(game.clock * (0.8 + hash01(i) * 2) + i));
+    ctx.fillStyle = `rgba(${th.stars},${0.15 + 0.35 * tw})`;
+    const r = 0.8 + hash01(i * 5.3) * 1.6;
+    ctx.fillRect(x, y, r, r);
+  }
+  // Parallax layer 2: distant city blocks with lit windows, moving at 0.4x.
+  for (let i = 0; i < 26; i++) {
+    const side = i % 2 ? 1 : -1;
+    const x = side < 0 ? hash01(i * 2.3) * 200 - 40 : W - 160 + hash01(i * 2.3) * 200;
+    const bh = 60 + hash01(i * 4.1) * 120;
+    const y = ((hash01(i * 9.1) * (H + 260) + game.dist * 0.4) % (H + 260)) - 200;
+    const bw = 40 + hash01(i * 6.7) * 50;
+    ctx.fillStyle = th.city;
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(x, y, bw, bh);
+    ctx.globalAlpha = 0.5 + 0.3 * game.beatFlash;
+    ctx.fillStyle = `rgb(${th.cityLight})`;
+    for (let wy = 8; wy < bh - 6; wy += 14) {
+      for (let wx = 6; wx < bw - 6; wx += 12) {
+        if (hash01(i * 13 + wx * 0.7 + wy * 0.3) > 0.62) ctx.fillRect(x + wx, y + wy, 3, 4);
+      }
+    }
+  }
+  ctx.restore();
+
+  // Ground grid (moves with the road, so it reads as nearest).
+  ctx.strokeStyle = `rgba(${th.grid},${0.12 + 0.12 * game.beatFlash})`;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += 64) {
+    ctx.moveTo(x + 0.5, -30);
+    ctx.lineTo(x + 0.5, H + 30);
+  }
+  const GRID = 64;
+  const dMin = game.dist - (H - CFG.PLAYER_Y) - GRID;
+  const dMax = game.dist + CFG.PLAYER_Y + GRID;
+  for (let n = Math.floor(dMin / GRID); n <= Math.ceil(dMax / GRID); n++) {
+    const y = Math.round(worldToScreenY(n * GRID)) + 0.5;
+    ctx.moveTo(-30, y);
+    ctx.lineTo(W + 30, y);
+  }
+  ctx.stroke();
+}
+
+/**
+ * Draw the curved road as thin horizontal strips. Each strip samples the
+ * road centre at its own world distance, which produces smooth curves and
+ * makes markings scroll as the car moves forward.
+ */
+function drawRoad() {
+  const th = theme();
+  const speedGlow = clamp(game.speed / CFG.MAX_SPEED, 0, 1);
+  const STEP = 3;
+  const half = CFG.ROAD_HALF;
+  const R = CFG.RUMBLE;
+  const leftEdge = [];
+  const rightEdge = [];
+
+  for (let y = -STEP * 2; y <= H + STEP * 2; y += STEP) {
+    const d = game.dist + (CFG.PLAYER_Y - y);
+    const cx = roadCenter(d);
+
+    ctx.fillStyle = (Math.floor(d / 80) & 1) ? th.road : th.roadAlt;
+    ctx.fillRect(cx - half, y, half * 2, STEP + 1);
+
+    ctx.fillStyle = (Math.floor(d / 36) & 1) ? th.rumbleA : th.rumbleB;
+    ctx.fillRect(cx - half - R, y, R, STEP + 1);
+    ctx.fillRect(cx + half, y, R, STEP + 1);
+
+    // Centre dashes stretch slightly with speed (motion-blur feel).
+    if ((Math.floor(d / 60) & 1) === 0 || (d % 60 + 60) % 60 < 18 * speedGlow) {
+      ctx.fillStyle = 'rgba(244,247,255,0.85)';
+      ctx.fillRect(cx - 3, y, 6, STEP + 1);
+    }
+    if (Math.floor(d / 45) % 3 === 0) {
+      ctx.fillStyle = `rgba(${th.lane},${0.3 + 0.25 * speedGlow})`;
+      ctx.fillRect(cx - half / 2 - 2, y, 4, STEP + 1);
+      ctx.fillRect(cx + half / 2 - 2, y, 4, STEP + 1);
+    }
+
+    leftEdge.push(cx - half - R, y);
+    rightEdge.push(cx + half + R, y);
+  }
+
+  // Neon road boundaries pulse with the beat.
+  ctx.save();
+  ctx.strokeStyle = game.beatAccent && game.beatFlash > 0.3 ? th.accent : th.edge;
+  ctx.shadowColor = ctx.strokeStyle;
+  for (const pass of [0, 1]) {
+    // Pass 0: wide soft glow. Pass 1: bright core line.
+    ctx.lineWidth = pass ? 2.5 + 1.5 * game.beatFlash : 8 + 4 * game.beatFlash;
+    ctx.globalAlpha = pass ? 1 : 0.25;
+    ctx.shadowBlur = pass ? 10 + 14 * game.beatFlash : 24;
+    for (const pts of [leftEdge, rightEdge]) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0], pts[1]);
+      for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/** Drift zones painted on the road: tinted area, chevrons and a banner. */
+function drawCornerMarkers() {
+  const half = CFG.ROAD_HALF;
+  for (const c of game.corners) {
+    const zs = c.d - CFG.DRIFT_ZONE_BEFORE;
+    const ze = c.d + CFG.DRIFT_ZONE_AFTER;
+    if (worldToScreenY(ze) > H + 40 || worldToScreenY(zs) < -80) continue;
+
+    let color = COLORS.orange;
+    if (c.result === 'perfect' || c.result === 'good') color = COLORS.purple;
+    else if (c.result === 'miss') color = 'rgba(255,62,165,0.6)';
+
+    ctx.fillStyle = c.result ? 'rgba(177,76,255,0.08)' : 'rgba(255,138,0,0.10)';
+    for (let d = zs; d < ze; d += 4) {
+      const y = worldToScreenY(d);
+      if (y < -4 || y > H + 4) continue;
+      const cx = roadCenter(d);
+      ctx.fillRect(cx - half, y, half * 2, 5);
+    }
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 8 + 10 * game.beatFlash;
+    for (let d = zs + 30; d < ze; d += 70) {
+      const y = worldToScreenY(d);
+      if (y < -20 || y > H + 20) continue;
+      const cx = roadCenter(d);
+      for (const ox of [-45, 0, 45]) {
+        ctx.beginPath();
+        ctx.moveTo(cx + ox - c.dir * 10, y - 14);
+        ctx.lineTo(cx + ox + c.dir * 10, y);
+        ctx.lineTo(cx + ox - c.dir * 10, y + 14);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Banner at the start of the drift zone.
+    const by = worldToScreenY(zs);
+    if (by > -40 && by < H + 40) {
+      const cx = roadCenter(zs);
+      ctx.save();
+      ctx.fillStyle = 'rgba(5,7,26,0.85)';
+      roundRectPath(ctx, cx - 90, by - 14, 180, 28, 6);
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(c.dir < 0 ? '◀  DRIFT LEFT' : 'DRIFT RIGHT  ▶', cx, by + 1);
+      ctx.restore();
+    }
+  }
+}
+
+/** Checkered start / finish line with a neon banner. */
+function drawTrackLine(d, label, color) {
+  const y = worldToScreenY(d);
+  if (y < -60 || y > H + 40) return;
+  const cx = roadCenter(d);
+  const half = CFG.ROAD_HALF;
+  const SQ = 17;
+  for (let row = 0; row < 2; row++) {
+    for (let i = 0; i < (half * 2) / SQ; i++) {
+      ctx.fillStyle = (i + row) % 2 ? '#111' : COLORS.white;
+      ctx.fillRect(cx - half + i * SQ, y - SQ * 2 + row * SQ, SQ, SQ);
+    }
+  }
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,7,26,0.85)';
+  roundRectPath(ctx, cx - 80, y - SQ * 2 - 36, 160, 28, 6);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, cx, y - SQ * 2 - 22);
+  ctx.restore();
+}
+
+/** Checkpoint gates: neon posts, a dashed line across the road and a label. */
+function drawCheckpoints() {
+  const half = CFG.ROAD_HALF + CFG.RUMBLE;
+  for (const cp of game.checkpoints) {
+    const y = worldToScreenY(cp.d);
+    if (y < -60 || y > H + 30) continue;
+    const cx = roadCenter(cp.d);
+    const color = !cp.passed ? COLORS.cyan : cp.clean ? '#7dffb0' : 'rgba(244,247,255,0.5)';
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 12 + 10 * game.beatFlash;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([18, 12]);
+    ctx.beginPath();
+    ctx.moveTo(cx - half, y);
+    ctx.lineTo(cx + half, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.arc(cx + side * (half + 10), y, 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(5,7,26,0.85)';
+    roundRectPath(ctx, cx - 75, y - 38, 150, 24, 6);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(cp.passed ? `CHECKPOINT ${cp.index} ✓` : `CHECKPOINT ${cp.index}`, cx, y - 26);
+    ctx.restore();
+  }
+}
+
+/** Pattern zones: a tinted band with ▲/⟲ marks and an entry banner. */
+function drawPatternZones() {
+  const half = CFG.ROAD_HALF;
+  for (const pt of game.patterns) {
+    if (worldToScreenY(pt.d1) > H + 40 || worldToScreenY(pt.d0) < -60) continue;
+    ctx.fillStyle = 'rgba(0,229,255,0.06)';
+    for (let d = pt.d0; d < pt.d1; d += 4) {
+      const y = worldToScreenY(d);
+      if (y < -4 || y > H + 4) continue;
+      ctx.fillRect(roadCenter(d) - half, y, half * 2, 5);
+    }
+    ctx.save();
+    ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    let i = 0;
+    for (let d = pt.d0 + 120; d < pt.d1; d += 240, i++) {
+      const y = worldToScreenY(d);
+      if (y < -20 || y > H + 20) continue;
+      const cx = roadCenter(d);
+      ctx.fillStyle = i % 2 ? 'rgba(177,76,255,0.55)' : 'rgba(0,229,255,0.55)';
+      ctx.fillText(i % 2 ? '⟲' : '▲', cx - half * 0.55, y);
+      ctx.fillText(i % 2 ? '⟲' : '▲', cx + half * 0.55, y);
+    }
+    ctx.restore();
+    for (const [d, label] of [[pt.d0, 'RHYTHM PATTERN  ▲ ⟲ ▲ ⟲'], [pt.d1, 'PATTERN END']]) {
+      const y = worldToScreenY(d);
+      if (y < -30 || y > H + 30) continue;
+      const cx = roadCenter(d);
+      ctx.save();
+      ctx.strokeStyle = COLORS.cyan;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.moveTo(cx - half, y); ctx.lineTo(cx + half, y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(5,7,26,0.85)';
+      roundRectPath(ctx, cx - 120, y - 13, 240, 26, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = COLORS.cyan;
+      ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, cx, y + 1);
+      ctx.restore();
+    }
+  }
+}
+
+/** Switch pads: the correct pad glows in the switch colour, the decoy is pink ✕. */
+function drawSwitches() {
+  for (const sw of game.switches) {
+    const yTop = worldToScreenY(sw.d + sw.len);
+    const yBot = worldToScreenY(sw.d);
+    if (yTop > H + 20 || yBot < -20) continue;
+    const midD = sw.d + sw.len / 2;
+    for (const decoy of [false, true]) {
+      const side = decoy ? -sw.side : sw.side;
+      const color = decoy ? COLORS.pink : sw.color;
+      // Pads follow the road centre row by row.
+      ctx.save();
+      ctx.globalAlpha = sw.active && decoy ? 0.25 : 1;
+      ctx.fillStyle = color;
+      ctx.globalAlpha *= sw.active && !decoy ? 0.45 : 0.16 + 0.14 * game.beatFlash;
+      for (let d = sw.d; d < sw.d + sw.len; d += 4) {
+        const y = worldToScreenY(d);
+        if (y < -4 || y > H + 4) continue;
+        const px = roadCenter(d) + side * CFG.ROAD_HALF * 0.5;
+        ctx.fillRect(px - SWITCH_PAD_HALF, y, SWITCH_PAD_HALF * 2, 5);
+      }
+      ctx.restore();
+      ctx.save();
+      ctx.globalAlpha = sw.active && decoy ? 0.25 : 1;
+      const px = roadCenter(midD) + side * CFG.ROAD_HALF * 0.5;
+      const ym = worldToScreenY(midD);
+      ctx.strokeStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 12 + 14 * game.beatFlash;
+      ctx.lineWidth = 3;
+      if (decoy) ctx.setLineDash([10, 8]);
+      ctx.strokeRect(px - SWITCH_PAD_HALF, yTop, SWITCH_PAD_HALF * 2, yBot - yTop);
+      ctx.setLineDash([]);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = color;
+      ctx.font = 'bold 30px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (!sw.active) {
+        // A scan line sweeps along the pad once per beat.
+        const phase = ((game.songTime / beatInterval()) % 1 + 1) % 1;
+        const sy = yBot - (yBot - yTop) * phase;
+        ctx.globalAlpha = 0.6;
+        ctx.fillRect(px - SWITCH_PAD_HALF + 4, sy - 2, SWITCH_PAD_HALF * 2 - 8, 4);
+        ctx.globalAlpha = sw.active && decoy ? 0.25 : 1;
+      }
+      ctx.fillText(decoy ? '✕' : (sw.active ? '✓' : '⚡'), px, ym - 14);
+      ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillText(decoy ? 'DECOY' : `SWITCH ${sw.index}`, px, ym + 16);
+      ctx.restore();
+    }
+  }
+}
+
+/** Gates: laser barriers in the switch colour; open gates slide to the sides. */
+function drawGates() {
+  const half = CFG.ROAD_HALF + CFG.RUMBLE;
+  for (const sw of game.switches) {
+    const y = worldToScreenY(sw.gate);
+    if (y < -60 || y > H + 30) continue;
+    const cx = roadCenter(sw.gate);
+    ctx.save();
+    // Posts.
+    ctx.fillStyle = '#141a45';
+    ctx.strokeStyle = sw.color;
+    ctx.lineWidth = 2;
+    for (const side of [-1, 1]) {
+      ctx.fillRect(cx + side * (half + 12) - 10, y - 16, 20, 32);
+      ctx.strokeRect(cx + side * (half + 12) - 10, y - 16, 20, 32);
+    }
+    if (!sw.active) {
+      // Closed: flickering laser bars.
+      ctx.strokeStyle = sw.color;
+      ctx.shadowColor = sw.color;
+      ctx.shadowBlur = 16;
+      ctx.globalAlpha = 0.75 + 0.25 * Math.sin(game.clock * 30);
+      for (const oy of [-8, 0, 8]) {
+        ctx.lineWidth = oy === 0 ? 4 : 2;
+        ctx.beginPath(); ctx.moveTo(cx - half, y + oy); ctx.lineTo(cx + half, y + oy); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      // Open: door panels slide from the centre to the edges, lasers fade out.
+      const k = smoothstep(0, 0.6, game.clock - (sw.openedAt ?? -9));
+      const doorW = half - 6;
+      ctx.fillStyle = 'rgba(125,255,176,0.35)';
+      ctx.fillRect(lerp(cx - doorW, cx - half, k), y - 5, lerp(doorW, 26, k), 10);
+      ctx.fillRect(lerp(cx, cx + half - 26, k), y - 5, lerp(doorW, 26, k), 10);
+      if (k < 1) {
+        ctx.globalAlpha = 1 - k;
+        ctx.strokeStyle = sw.color;
+        ctx.shadowColor = sw.color;
+        ctx.shadowBlur = 16;
+        ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(cx - half, y); ctx.lineTo(cx + half, y); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(5,7,26,0.85)';
+    roundRectPath(ctx, cx - 80, y - 44, 160, 24, 6);
+    ctx.fill();
+    ctx.strokeStyle = sw.active ? '#7dffb0' : sw.color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = sw.active ? '#7dffb0' : sw.color;
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(sw.active ? `GATE ${sw.index} OPEN` : `GATE ${sw.index} · ${sw.name} LOCK`, cx, y - 32);
+    ctx.restore();
+  }
+}
+
+/** Trees, buildings, towers and street lamps beside the road. */
+function drawScenery() {
+  for (const s of game.scenery) {
+    const y = worldToScreenY(s.d);
+    if (y < -90 || y > H + 90) continue;
+    const x = roadCenter(s.d) + s.side * (CFG.ROAD_HALF + CFG.RUMBLE + s.off + s.size);
+    if (x < -80 || x > W + 80) continue;
+
+    switch (s.type) {
+      case 'tree': {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath(); ctx.arc(x + 5, y + 6, s.size, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? COLORS.deepPurple : '#0f5a63';
+        ctx.beginPath(); ctx.arc(x, y, s.size, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? '#7a2fd6' : '#16a3a3';
+        ctx.beginPath(); ctx.arc(x - s.size * 0.2, y - s.size * 0.2, s.size * 0.6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = s.tint < 0.5 ? COLORS.pink : COLORS.cyan;
+        ctx.beginPath(); ctx.arc(x - s.size * 0.3, y - s.size * 0.3, 2.5, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+      case 'building': {
+        const w = s.size * 2.4, h = s.size * 2.4;
+        ctx.fillStyle = 'rgba(0,0,0,0.4)';
+        ctx.fillRect(x - w / 2 + 6, y - h / 2 + 8, w, h);
+        ctx.fillStyle = '#141a45';
+        ctx.fillRect(x - w / 2, y - h / 2, w, h);
+        ctx.strokeStyle = s.tint < 0.5 ? COLORS.purple : COLORS.cyan;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x - w / 2 + 1, y - h / 2 + 1, w - 2, h - 2);
+        ctx.fillStyle = '#232a63';
+        ctx.fillRect(x - w / 4, y - h / 4, w / 3, h / 4);
+        ctx.fillStyle = COLORS.orange;
+        ctx.fillRect(x + w / 6, y + h / 8, 6, 6);
+        break;
+      }
+      case 'tower': {
+        ctx.fillStyle = 'rgba(0,0,0,0.35)';
+        ctx.beginPath(); ctx.arc(x + 4, y + 5, s.size * 0.7, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#1b1f4f';
+        ctx.beginPath(); ctx.arc(x, y, s.size * 0.7, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = COLORS.orange;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(x, y, s.size * 0.45, 0, Math.PI * 2); ctx.stroke();
+        // Tower lights flash on the beat.
+        ctx.fillStyle = `rgba(255,62,165,${0.35 + game.beatFlash * 0.65})`;
+        ctx.beginPath(); ctx.arc(x, y, 3 + game.beatFlash * 2, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+      case 'lamp': {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const g = ctx.createRadialGradient(x, y, 0, x, y, 34);
+        g.addColorStop(0, 'rgba(255,138,0,0.45)');
+        g.addColorStop(1, 'rgba(255,138,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(x, y, 34, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = '#ffd29a';
+        ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+        break;
+      }
+    }
+  }
+}
+
+/** Traffic cones and striped barriers (knocked-away ones fly off and fade). */
+function drawObstacles() {
+  for (const o of game.obstacles) {
+    let y = worldToScreenY(o.d);
+    if (y < -60 || y > H + 60) continue;
+    let x = roadCenter(o.d) + o.u * CFG.ROAD_HALF;
+    let rot = 0;
+    let alpha = 1;
+    if (o.hit) {
+      if (o.hitT > 0.8) continue;
+      x += o.flyDir * o.hitT * 320;
+      y -= o.hitT * 120;
+      rot = o.flyDir * o.hitT * 9;
+      alpha = 1 - o.hitT / 0.8;
+    }
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    if (o.type === 'cone') {
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      roundRectPath(ctx, -10, -8, 24, 24, 4); ctx.fill();
+      ctx.fillStyle = '#7a2a00';
+      roundRectPath(ctx, -12, -12, 24, 24, 4); ctx.fill();
+      ctx.shadowColor = COLORS.orange;
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = COLORS.orange;
+      ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = COLORS.white;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#ffd29a';
+      ctx.beginPath(); ctx.arc(0, 0, 2, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const { hw, hh } = OBSTACLE_SIZE.barrier;
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(-hw + 4, -hh + 5, hw * 2, hh * 2);
+      ctx.save();
+      roundRectPath(ctx, -hw, -hh, hw * 2, hh * 2, 4);
+      ctx.clip();
+      ctx.fillStyle = '#1a1f4a';
+      ctx.fillRect(-hw, -hh, hw * 2, hh * 2);
+      ctx.fillStyle = COLORS.orange;
+      for (let sx = -hw - 20; sx < hw + 20; sx += 16) {
+        ctx.beginPath();
+        ctx.moveTo(sx, hh); ctx.lineTo(sx + 8, hh);
+        ctx.lineTo(sx + 8 + 20, -hh); ctx.lineTo(sx + 20, -hh);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.restore();
+      ctx.strokeStyle = COLORS.orange;
+      ctx.shadowColor = COLORS.orange;
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 2;
+      roundRectPath(ctx, -hw, -hh, hw * 2, hh * 2, 4); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = COLORS.cyan;
+      ctx.fillRect(-hw + 2, -3, 4, 6);
+      ctx.fillRect(hw - 6, -3, 4, 6);
+    }
+    ctx.restore();
+  }
+}
+
+/** The player's car, drawn top-down with canvas shapes only. */
+function drawCar() {
+  const car = game.car;
+  // Blink during post-crash invulnerability.
+  if (game.invuln > 0 && Math.floor(game.invuln * 10) % 2 === 0) ctx.globalAlpha = 0.35;
+
+  ctx.save();
+  ctx.translate(car.x, CFG.PLAYER_Y);
+  ctx.rotate(car.angle);
+
+  // Underglow pulses with the beat.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 56);
+  glow.addColorStop(0, `rgba(177,76,255,${0.18 + 0.3 * game.beatFlash})`);
+  glow.addColorStop(1, 'rgba(177,76,255,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(0, 0, 56, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  // Headlight beams.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const beam = ctx.createLinearGradient(0, -30, 0, -150);
+  beam.addColorStop(0, 'rgba(180,240,255,0.28)');
+  beam.addColorStop(1, 'rgba(180,240,255,0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(-12, -30); ctx.lineTo(-40, -150); ctx.lineTo(40, -150); ctx.lineTo(12, -30);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  // Exhaust flame after an on-beat boost.
+  if (car.boost > 0 && game.state === STATE.PLAYING) {
+    const len = (14 + Math.random() * 10) * (0.6 + car.boost * 2);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const ex of [-7, 7]) {
+      ctx.fillStyle = 'rgba(255,138,0,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(ex - 4, 30); ctx.lineTo(ex, 30 + len); ctx.lineTo(ex + 4, 30);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(0,229,255,0.9)';
+      ctx.beginPath();
+      ctx.moveTo(ex - 2, 30); ctx.lineTo(ex, 30 + len * 0.5); ctx.lineTo(ex + 2, 30);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRectPath(ctx, -14, -24, 34, 62, 9); ctx.fill();
+
+  // Wheels: tread stripes scroll with speed; front wheels turn with steering.
+  const steerRot = car.steerVis * 0.35;
+  for (const [wx, wy, front] of [[-17, -19, true], [17, -19, true], [-17, 17, false], [17, 17, false]]) {
+    ctx.save();
+    ctx.translate(wx, wy);
+    if (front) ctx.rotate(steerRot);
+    roundRectPath(ctx, -4, -8, 8, 16, 2.5);
+    ctx.fillStyle = '#0b0b12';
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = 'rgba(120,130,170,0.55)';
+    const phase = car.wheelPhase % 6;
+    for (let ty = -14 + phase; ty < 10; ty += 6) ctx.fillRect(-4, ty, 8, 2);
+    ctx.restore();
+    ctx.fillStyle = front ? COLORS.cyan : COLORS.purple;     // neon rim
+    ctx.fillRect(wx < 0 ? 2 : -3, -2, 1.5, 4);
+    ctx.restore();
+  }
+
+  // Body with neon glow and a top-lit gradient.
+  ctx.save();
+  ctx.shadowColor = COLORS.cyan;
+  ctx.shadowBlur = 18 + 8 * game.beatFlash;
+  const body = ctx.createLinearGradient(-16, 0, 16, 0);
+  body.addColorStop(0, '#008fb0');
+  body.addColorStop(0.35, COLORS.cyan);
+  body.addColorStop(0.55, '#8ff6ff');
+  body.addColorStop(1, '#0078a0');
+  ctx.fillStyle = body;
+  // Tapered nose, wider rear.
+  ctx.beginPath();
+  ctx.moveTo(-9, -32);
+  ctx.quadraticCurveTo(0, -36, 9, -32);
+  ctx.lineTo(14, -18);
+  ctx.lineTo(16, 20);
+  ctx.quadraticCurveTo(16, 30, 8, 30);
+  ctx.lineTo(-8, 30);
+  ctx.quadraticCurveTo(-16, 30, -16, 20);
+  ctx.lineTo(-14, -18);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Side pods / air intakes.
+  ctx.fillStyle = '#05506a';
+  ctx.fillRect(-16, -2, 3, 14);
+  ctx.fillRect(13, -2, 3, 14);
+
+  // Purple racing stripes.
+  ctx.fillStyle = COLORS.purple;
+  ctx.fillRect(-5, -33, 3, 63);
+  ctx.fillRect(2, -33, 3, 63);
+
+  // Cockpit / windshield with a moving glint.
+  ctx.fillStyle = '#0a1a3a';
+  roundRectPath(ctx, -10, -12, 20, 19, 6); ctx.fill();
+  ctx.fillStyle = `rgba(0,229,255,${0.25 + 0.2 * Math.sin(game.clock * 3)})`;
+  roundRectPath(ctx, -8, -10, 7, 6, 2); ctx.fill();
+
+  // Race number on the engine cover.
+  ctx.fillStyle = COLORS.white;
+  ctx.font = 'bold 9px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('07', 0, 16);
+
+  // Rear spoiler.
+  ctx.fillStyle = COLORS.orange;
+  ctx.fillRect(-18, 25, 36, 6);
+  ctx.fillStyle = COLORS.hotOrange;
+  ctx.fillRect(-18, 29, 36, 2);
+
+  // Headlights & tail lights (tail lights flare when braking).
+  ctx.fillStyle = '#fff6c2';
+  ctx.fillRect(-11, -32, 6, 3);
+  ctx.fillRect(5, -32, 6, 3);
+  ctx.save();
+  if (car.braking) { ctx.shadowColor = COLORS.pink; ctx.shadowBlur = 16; }
+  ctx.fillStyle = car.braking ? '#ff7ac4' : COLORS.pink;
+  ctx.fillRect(-14, 21, 6, car.braking ? 4 : 3);
+  ctx.fillRect(8, 21, 6, car.braking ? 4 : 3);
+  ctx.restore();
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles(layer) {
+  for (const p of game.particles) {
+    if (p.layer !== layer) continue;
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    if (p.type === 'smoke') {
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+    } else if (p.type === 'skid') {
+      ctx.fillRect(p.x - p.size / 2, p.y - 3, p.size, 6);
+    } else if (p.type === 'spark') {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillRect(p.x - 1, p.y - 1, p.size + 1, p.size + 1);
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
+      ctx.restore();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/** Streaks that appear at high speed to sell the sense of velocity. */
+function drawSpeedLines() {
+  const ratio = game.speed / CFG.MAX_SPEED;
+  if (ratio < 0.55 || isMenuState()) return;
+  const strength = (ratio - 0.55) / 0.45;
+  ctx.save();
+  ctx.strokeStyle = `rgba(200,240,255,${0.35 * strength})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < 18; i++) {
+    const side = i % 2 ? 1 : -1;
+    const x = W / 2 + side * (230 + hash01(i) * 260);
+    const y = ((hash01(i + 50) * (H + 200) + game.dist * 1.6) % (H + 200)) - 100;
+    const len = 30 + 70 * strength;
+    ctx.moveTo(x, y);
+    ctx.lineTo(x, y + len);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawMessages() {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const m of game.messages) {
+    const k = m.t / m.life;
+    ctx.globalAlpha = 1 - k;
+    ctx.fillStyle = m.color;
+    ctx.shadowColor = m.color;
+    ctx.shadowBlur = 16;
+    if (m.big) {
+      ctx.font = `italic 900 ${Math.round(72 + k * 40)}px "Arial Black", Impact, sans-serif`;
+      ctx.fillText(m.text, m.x, m.y);
+    } else {
+      ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillText(m.text, m.x, m.y - k * 50);
+    }
+  }
+  ctx.restore();
+}
+
+/** PERFECT/GOOD flash, ring bursts, MISS vignette and multiplier pop-ups. */
+function drawFeedbackFx() {
+  const fx = game.fx;
+  ctx.save();
+  // Ring bursts around the car.
+  fx.rings = fx.rings.filter(r => game.clock - r.t < 0.45);
+  for (const r of fx.rings) {
+    const k = (game.clock - r.t) / 0.45;
+    ctx.globalAlpha = 1 - k;
+    ctx.strokeStyle = r.color;
+    ctx.shadowColor = r.color;
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = r.big ? 5 : 3;
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, 28 + k * (r.big ? 90 : 60), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+  // Full-screen colour flash.
+  if (fx.flash) {
+    const age = game.clock - fx.flash.t;
+    if (age < 0.2) {
+      ctx.globalAlpha = fx.flash.strength * (1 - age / 0.2);
+      ctx.fillStyle = fx.flash.color;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+  // MISS warning: red edges that fade quickly.
+  const missAge = game.clock - fx.miss;
+  if (missAge < 0.4) {
+    ctx.globalAlpha = 1 - missAge / 0.4;
+    const v = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.85);
+    v.addColorStop(0, 'rgba(255,40,90,0)');
+    v.addColorStop(1, 'rgba(255,40,90,0.55)');
+    ctx.fillStyle = v;
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = COLORS.pink;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(3, 3, W - 6, H - 6);
+  }
+  // Multiplier increase pop-up.
+  if (fx.comboPop) {
+    const age = game.clock - fx.comboPop.t;
+    if (age < 1.1) {
+      const scale = age < 0.15 ? 0.6 + age / 0.15 * 0.6 : 1.2 - Math.min(0.2, (age - 0.15) * 0.8);
+      ctx.globalAlpha = age > 0.8 ? (1.1 - age) / 0.3 : 1;
+      ctx.translate(W / 2, H / 2);
+      ctx.scale(scale, scale);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = 'italic 900 46px "Arial Black", Impact, sans-serif';
+      ctx.fillStyle = COLORS.gold;
+      ctx.shadowColor = COLORS.orange;
+      ctx.shadowBlur = 26;
+      ctx.fillText(`x${fx.comboPop.mult.toFixed(1)} MULTIPLIER!`, 0, 0);
+    } else {
+      fx.comboPop = null;
+    }
+  }
+  ctx.restore();
+}
+
+/** Screen-edge flash on every beat (orange on bar downbeats). */
+function drawBeatVignette() {
+  if (game.beatFlash < 0.05) return;
+  ctx.save();
+  ctx.strokeStyle = game.beatAccent ? COLORS.orange : COLORS.cyan;
+  ctx.globalAlpha = game.beatFlash * 0.45;
+  ctx.lineWidth = 10;
+  ctx.shadowColor = ctx.strokeStyle;
+  ctx.shadowBlur = 24;
+  ctx.strokeRect(5, 5, W - 10, H - 10);
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------
+// Rendering — UI (buttons, HUD, screens)
+// ---------------------------------------------------------------------
+/** Canvas-drawn buttons. Each is only visible/clickable in listed states. */
+const BUTTONS = [
+  // Title
+  { id: 'play', x: 360, y: 318, w: 240, h: 58, label: 'PLAY ▶', primary: true, font: 24, states: [STATE.TITLE], action: openLevelSelect },
+  { id: 'menuMute', x: 872, y: 14, w: 74, h: 36, label: () => (audio.muted ? '♪ OFF' : '♪ ON'), font: 14, states: [STATE.TITLE, STATE.LEVEL_SELECT], action: toggleMute },
+  // Level select: the two cards are big buttons drawn by drawLevelSelect().
+  { id: 'card1', x: 100, y: 128, w: 360, h: 322, custom: true, states: [STATE.LEVEL_SELECT], action: () => startLevel(0) },
+  { id: 'card2', x: 500, y: 128, w: 360, h: 322, custom: true, states: [STATE.LEVEL_SELECT], action: () => startLevel(1) },
+  { id: 'lsBack', x: 400, y: 476, w: 160, h: 46, label: '◀ BACK', font: 17, states: [STATE.LEVEL_SELECT], action: goToTitle },
+  // In-race HUD
+  { id: 'hudMute', hud: true, x: 676, y: 11, w: 58, h: 36, label: () => (audio.muted ? '♪ OFF' : '♪ ON'), font: 13, states: [STATE.PLAYING, STATE.PAUSED], action: toggleMute },
+  { id: 'hudPause', hud: true, x: 744, y: 11, w: 52, h: 36, label: () => (game.state === STATE.PAUSED ? '▶' : 'II'), states: [STATE.PLAYING, STATE.PAUSED], action: togglePause },
+  { id: 'hudRestart', hud: true, x: 806, y: 11, w: 136, h: 36, label: '↻ RESTART', primary: true, font: 16, states: [STATE.PLAYING, STATE.PAUSED], action: restartRace },
+  // Pause menu
+  { id: 'resume', x: 380, y: 222, w: 200, h: 48, label: 'RESUME', primary: true, states: [STATE.PAUSED], action: togglePause },
+  { id: 'pauseRestart', x: 380, y: 280, w: 200, h: 48, label: 'RESTART', states: [STATE.PAUSED], action: restartRace },
+  { id: 'pauseSelect', x: 380, y: 338, w: 200, h: 48, label: 'LEVEL SELECT', states: [STATE.PAUSED], action: openLevelSelect },
+  { id: 'pauseMenu', x: 380, y: 396, w: 200, h: 40, label: 'MAIN MENU', font: 15, states: [STATE.PAUSED], action: goToTitle },
+  // Level Complete (a next level exists): Continue / Restart / Menu.
+  { id: 'continue', x: 290, y: 436, w: 150, h: 48, label: 'CONTINUE ▶', primary: true, font: 17, states: [STATE.WIN], when: () => hasNextLevel(), action: continueToNextLevel },
+  { id: 'winRestart', x: 452, y: 436, w: 120, h: 48, label: 'RESTART', font: 16, states: [STATE.WIN], when: () => hasNextLevel(), action: restartRace },
+  { id: 'winMenu', x: 584, y: 436, w: 86, h: 48, label: 'MENU', font: 16, states: [STATE.WIN], when: () => hasNextLevel(), action: goToTitle },
+  // Final victory (last level cleared)
+  { id: 'victorySelect', x: 280, y: 448, w: 170, h: 48, label: 'LEVEL SELECT', primary: true, font: 16, states: [STATE.WIN], when: () => !hasNextLevel(), action: openLevelSelect },
+  { id: 'victoryReplay', x: 462, y: 448, w: 120, h: 48, label: 'REPLAY', font: 16, states: [STATE.WIN], when: () => !hasNextLevel(), action: restartRace },
+  { id: 'victoryMenu', x: 594, y: 448, w: 86, h: 48, label: 'MENU', font: 16, states: [STATE.WIN], when: () => !hasNextLevel(), action: goToTitle },
+  // Lost: Retry / Level select / Menu
+  { id: 'endRestart', x: 290, y: 436, w: 150, h: 48, label: '↻ RETRY', primary: true, font: 17, states: [STATE.LOSE], action: restartRace },
+  { id: 'loseSelect', x: 452, y: 436, w: 120, h: 48, label: 'LEVELS', font: 16, states: [STATE.LOSE], action: openLevelSelect },
+  { id: 'endMenu', x: 584, y: 436, w: 86, h: 48, label: 'MENU', font: 16, states: [STATE.LOSE], action: goToTitle }
+];
+
+function visibleButtons() {
+  return BUTTONS.filter(b => b.states.includes(game.state) && (!b.when || b.when()));
+}
+
+function buttonAt(x, y) {
+  return visibleButtons().find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
+}
+
+function drawButton(b) {
+  if (b.custom) return; // drawn by its own screen
+  const hover = buttonAt(mouse.x, mouse.y) === b;
+  // Hover: slight lift. Click: quick squash (~0.15 s).
+  const press = Math.max(0, 1 - (game.clock - (b.pressedAt || -9)) / 0.15);
+  const scale = (hover ? 1.04 : 1) - 0.08 * press;
+  ctx.save();
+  ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+  ctx.scale(scale, scale);
+  ctx.translate(-(b.x + b.w / 2), -(b.y + b.h / 2) + (hover ? -1 : 0));
+  roundRectPath(ctx, b.x, b.y, b.w, b.h, 10);
+  const g = ctx.createLinearGradient(b.x, b.y, b.x, b.y + b.h);
+  if (b.primary) { g.addColorStop(0, COLORS.orange); g.addColorStop(1, COLORS.hotOrange); }
+  else { g.addColorStop(0, '#2a1260'); g.addColorStop(1, '#160a3a'); }
+  ctx.fillStyle = g;
+  ctx.shadowColor = b.primary ? COLORS.orange : COLORS.cyan;
+  ctx.shadowBlur = hover ? 26 + 10 * press : 10;
+  ctx.fill();
+  if (press > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${0.35 * press})`;
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = hover ? COLORS.white : (b.primary ? '#ffd29a' : COLORS.cyan);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.white;
+  ctx.font = `bold ${b.font || 18}px "Trebuchet MS", "Segoe UI", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(typeof b.label === 'function' ? b.label() : b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+  ctx.restore();
+}
+
+function drawStat(x, label, value, color) {
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(label, x, 20);
+  ctx.fillStyle = color;
+  ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(value, x, 44);
+}
+
+/**
+ * Beat lane: markers slide in from both sides toward the centre target and
+ * meet it exactly on the beat. Shaded areas show the GOOD and PERFECT windows,
+ * and a shrinking ring counts down to the next beat.
+ */
+function drawBeatLane() {
+  const shakeAge = game.clock - game.fx.laneShake;
+  const cx = W / 2 + (shakeAge < 0.25 ? Math.sin(shakeAge * 90) * 6 * (1 - shakeAge / 0.25) : 0);
+  const y = 572, half = 170;
+  const I = beatInterval();
+  const span = 2 * I;               // seconds shown on each side
+  const pxPerSec = half / span;
+  const t = game.songTime;
+
+  ctx.save();
+  roundRectPath(ctx, cx - half, y - 11, half * 2, 22, 11);
+  ctx.fillStyle = 'rgba(10,15,46,0.92)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(177,76,255,0.7)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Timing windows.
+  ctx.fillStyle = 'rgba(0,229,255,0.18)';
+  ctx.fillRect(cx - CFG.GOOD_WINDOW * pxPerSec, y - 11, CFG.GOOD_WINDOW * 2 * pxPerSec, 22);
+  ctx.fillStyle = 'rgba(255,201,74,0.28)';
+  ctx.fillRect(cx - CFG.PERFECT_WINDOW * pxPerSec, y - 11, CFG.PERFECT_WINDOW * 2 * pxPerSec, 22);
+
+  // Beat markers (mirrored on both sides).
+  ctx.save();
+  roundRectPath(ctx, cx - half, y - 11, half * 2, 22, 11);
+  ctx.clip();
+  const first = Math.ceil((t - 0.3) / I);
+  const last = Math.floor((t + span) / I);
+  for (let k = first; k <= last; k++) {
+    if (k < -CFG.COUNTDOWN_BEATS) continue;
+    const dtb = k * I - t;
+    const res = game.judged.get(k);
+    let color = k < 0 ? COLORS.white : (k % 4 === 0 ? COLORS.orange : COLORS.cyan);
+    if (res === 'perfect') color = COLORS.gold;
+    else if (res === 'good') color = '#7dffb0';
+    else if (res === 'miss' || res === 'empty') color = COLORS.pink;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = dtb < 0 ? clamp(1 + dtb / 0.3, 0, 1) : 1;
+    const off = Math.max(0, dtb) * pxPerSec;
+    const action = k >= 0 ? projectedAction(k) : null;
+    if (action) {
+      // Pattern beats: ▲ = accelerate, ● = drift.
+      if (!res) ctx.fillStyle = action === 'A' ? COLORS.cyan : COLORS.purple;
+      for (const x of [cx - off, cx + off]) {
+        ctx.beginPath();
+        if (action === 'A') {
+          ctx.moveTo(x, y - 9); ctx.lineTo(x + 8, y + 7); ctx.lineTo(x - 8, y + 7); ctx.closePath();
+        } else {
+          ctx.arc(x, y, 7, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+    } else {
+      const w = k % 4 === 0 ? 6 : 4;
+      ctx.fillRect(cx - off - w / 2, y - 9, w, 18);
+      ctx.fillRect(cx + off - w / 2, y - 9, w, 18);
+    }
+  }
+  ctx.restore();
+
+  // Timing needle: where the last judged input landed relative to the beat.
+  const lt = game.fx.lastTap;
+  if (lt && game.clock - lt.t < 1.2) {
+    const a = Math.abs(lt.off);
+    const nx = cx + clamp(lt.off, -span, span) * pxPerSec;
+    ctx.globalAlpha = 1 - (game.clock - lt.t) / 1.2;
+    ctx.fillStyle = a <= CFG.PERFECT_WINDOW ? COLORS.gold : a <= CFG.GOOD_WINDOW ? COLORS.cyan : COLORS.pink;
+    ctx.beginPath();
+    ctx.moveTo(nx, y - 12); ctx.lineTo(nx - 5, y - 19); ctx.lineTo(nx + 5, y - 19);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillRect(nx - 1, y - 12, 2, 24);
+    ctx.globalAlpha = 1;
+  }
+  ctx.font = 'bold 9px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.4)';
+  ctx.textAlign = 'center';
+  ctx.fillText('EARLY', cx - half + 26, y + 20);
+  ctx.fillText('LATE', cx + half - 22, y + 20);
+
+  // Countdown ring shrinking onto the target, then the target itself.
+  const phase = ((t % I) + I) % I;
+  const toNext = I - phase;
+  ctx.strokeStyle = COLORS.white;
+  ctx.globalAlpha = 0.25 + 0.75 * (1 - toNext / I);
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, y, 13 + 26 * (toNext / I), 0, Math.PI * 2); ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.shadowColor = game.beatAccent ? COLORS.orange : COLORS.cyan;
+  ctx.shadowBlur = 10 + 20 * game.beatFlash;
+  ctx.fillStyle = game.beatFlash > 0.4 ? COLORS.white : '#2a1260';
+  ctx.beginPath(); ctx.arc(cx, y, 11 + 4 * game.beatFlash, 0, Math.PI * 2); ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = COLORS.cyan;
+  ctx.stroke();
+  ctx.restore();
+
+  // BPM readout.
+  ctx.save();
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = COLORS.cyan;
+  ctx.fillText(`${CFG.BPM}`, cx - half - 34, y - 4);
+  ctx.font = 'bold 10px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.fillText('BPM', cx - half - 34, y + 12);
+  ctx.fillStyle = game.beatFlash > 0.4 ? COLORS.white : 'rgba(244,247,255,0.35)';
+  ctx.font = '18px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText('♩', cx - half - 12, y);
+  ctx.restore();
+
+  // Latest timing feedback above the lane.
+  const j = game.lastJudge;
+  if (j) {
+    const age = game.clock - j.t;
+    if (age < 1.2) {
+      ctx.save();
+      ctx.globalAlpha = clamp(1.2 - age, 0, 1);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const pop = 1 + 0.25 * Math.max(0, 1 - age * 6);
+      ctx.font = `italic 900 ${Math.round(20 * pop)}px "Arial Black", Impact, sans-serif`;
+      ctx.fillStyle = j.color;
+      ctx.shadowColor = j.color;
+      ctx.shadowBlur = 14;
+      ctx.fillText(j.text, cx, y - 34);
+      ctx.shadowBlur = 0;
+      ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillStyle = 'rgba(244,247,255,0.75)';
+      ctx.fillText(j.detail, cx, y - 18);
+      ctx.restore();
+    }
+  }
+}
+
+/** Combo counter and multiplier (bottom-right). */
+function drawCombo() {
+  const mult = comboMultiplier();
+  ctx.save();
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.fillText('COMBO', W - 20, H - 62);
+  const color = mult >= 3 ? COLORS.gold : mult >= 2 ? COLORS.orange : mult > 1 ? COLORS.purple : COLORS.white;
+  const cb = Math.max(0, 1 - (game.clock - game.fx.comboBump) / 0.2);
+  ctx.save();
+  ctx.translate(W - 20, H - 30);
+  ctx.scale(1 + 0.25 * cb, 1 + 0.25 * cb);
+  ctx.font = 'italic 900 30px "Arial Black", Impact, sans-serif';
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = game.combo > 0 ? 12 + 14 * cb : 0;
+  ctx.fillText(String(game.combo), 0, 0);
+  ctx.restore();
+  ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = color;
+  ctx.fillText(`x${mult.toFixed(1)} MULTIPLIER`, W - 20, H - 12);
+  ctx.restore();
+}
+
+/** Drift status line (bottom-left, above the hull). */
+function drawDriftStatus() {
+  const car = game.car;
+  let text = 'READY';
+  let color = COLORS.cyan;
+  if (game.instability > 0.05) {
+    text = 'UNSTABLE';
+    color = COLORS.pink;
+  } else if (game.driftAssist && car.drifting) {
+    text = `CARVING ${car.driftDir < 0 ? '◀' : '▶'}`;
+    color = COLORS.purple;
+  } else if (car.drifting) {
+    text = `SLIDING ${car.driftDir < 0 ? '◀' : '▶'}`;
+    color = COLORS.orange;
+  } else if (cornerInDriftZone() && !cornerInDriftZone().judged) {
+    text = 'DRIFT NOW!';
+    color = Math.floor(game.clock * 8) % 2 ? COLORS.gold : COLORS.orange;
+  }
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.7)';
+  ctx.fillText('DRIFT', 20, H - 52);
+  ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = color;
+  ctx.fillText(text, 70, H - 52);
+  if (game.instability > 0.05) {
+    ctx.fillStyle = 'rgba(255,62,165,0.25)';
+    ctx.fillRect(70, H - 46, 110, 4);
+    ctx.fillStyle = COLORS.pink;
+    ctx.fillRect(70, H - 46, 110 * game.instability, 4);
+  }
+  ctx.restore();
+}
+
+/** Upcoming-corner warning panel (top centre). */
+function drawCornerIndicator() {
+  const c = game.corners.find(cc => game.dist < cc.d + cc.len && cc.d - CFG.DRIFT_ZONE_BEFORE - game.dist < CFG.CORNER_WARNING);
+  if (!c) return;
+  const I = beatInterval();
+  const toZone = c.d - CFG.DRIFT_ZONE_BEFORE - game.dist;
+  const inZone = cornerInDriftZone() === c;
+
+  let line2;
+  let color = COLORS.orange;
+  if (c.result === 'perfect' || c.result === 'good') { line2 = 'NICE CARVE — HOLD SPACE'; color = COLORS.purple; }
+  else if (c.result === 'miss') { line2 = 'CORNER MISSED'; color = COLORS.pink; }
+  else if (inZone || toZone <= 0) { line2 = 'DRIFT NOW — ON THE BEAT!'; color = Math.floor(game.clock * 8) % 2 ? COLORS.gold : COLORS.orange; }
+  else {
+    const beats = Math.max(1, Math.ceil(toZone / Math.max(game.speed, 1) / I));
+    line2 = beats > 9 ? 'DRIFT ZONE AHEAD' : `DRIFT IN ${beats} BEAT${beats === 1 ? '' : 'S'}`;
+  }
+
+  ctx.save();
+  const x = W / 2 - 150, y = 66, w = 300, h = 46;
+  roundRectPath(ctx, x, y, w, h, 10);
+  ctx.fillStyle = 'rgba(5,7,26,0.82)';
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = inZone ? 18 + 12 * game.beatFlash : 8;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  // Direction arrow.
+  ctx.fillStyle = color;
+  const ax = c.dir < 0 ? x + 28 : x + w - 28;
+  ctx.beginPath();
+  ctx.moveTo(ax + c.dir * 12, y + h / 2);
+  ctx.lineTo(ax - c.dir * 8, y + h / 2 - 13);
+  ctx.lineTo(ax - c.dir * 8, y + h / 2 + 13);
+  ctx.closePath();
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(`⚠ ${c.dir < 0 ? 'LEFT' : 'RIGHT'} CORNER`, W / 2, y + 15);
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = COLORS.white;
+  ctx.fillText(line2, W / 2, y + 33);
+  ctx.restore();
+}
+
+/** Full gameplay HUD: top bar + bottom rhythm band. */
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,7,26,0.8)';
+  ctx.fillRect(0, 0, W, HUD_HEIGHT);
+  const line = ctx.createLinearGradient(0, 0, W, 0);
+  line.addColorStop(0, COLORS.cyan);
+  line.addColorStop(0.5, COLORS.purple);
+  line.addColorStop(1, COLORS.orange);
+  ctx.fillStyle = line;
+  ctx.fillRect(0, HUD_HEIGHT - 2, W, 2);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  // Score counts up and pops when it increases.
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText('SCORE', 22, 20);
+  ctx.save();
+  const bump = Math.max(0, 1 - (game.clock - game.scoreBump) / 0.25);
+  ctx.translate(22, 44);
+  ctx.scale(1 + 0.15 * bump, 1 + 0.15 * bump);
+  ctx.fillStyle = bump > 0.5 ? COLORS.white : COLORS.cyan;
+  ctx.shadowColor = COLORS.cyan;
+  ctx.shadowBlur = 6 + 12 * bump;
+  ctx.font = 'bold 22px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(String(Math.floor(game.displayScore)).padStart(6, '0'), 0, 0);
+  ctx.restore();
+
+  drawStat(168, 'SPEED', `${Math.round(game.speed * CFG.SPEED_TO_KMH)} km/h`, COLORS.orange);
+  // Segmented speed meter under the readout (cyan -> orange -> pink near max).
+  const speedFrac = clamp(game.speed / CFG.MAX_SPEED, 0, 1);
+  for (let i = 0; i < 14; i++) {
+    const on = i < Math.round(speedFrac * 14);
+    ctx.fillStyle = !on ? 'rgba(244,247,255,0.12)' : i < 7 ? COLORS.cyan : i < 11 ? COLORS.orange : COLORS.pink;
+    ctx.fillRect(168 + i * 9, 49, 7, 4);
+  }
+  const shownTime = game.state === STATE.WIN || game.state === STATE.LOSE ? game.finalTime : game.time;
+  if (CFG.TIME_LIMIT != null) {
+    // Timed level: count down, turning pink and pulsing in the last 20 s.
+    const left = Math.max(0, CFG.TIME_LIMIT - shownTime);
+    const urgent = left <= 20 && game.state === STATE.PLAYING;
+    const color = urgent ? (Math.floor(game.clock * 4) % 2 ? COLORS.pink : COLORS.white) : COLORS.white;
+    drawStat(318, 'TIME LEFT', formatTime(left), color);
+  } else {
+    drawStat(318, 'TIME', formatTime(shownTime), COLORS.white);
+  }
+
+  // Track progress bar.
+  const progress = clamp(game.dist / CFG.TRACK_LENGTH, 0, 1);
+  const bx = 458, by = 32, bw = 205, bh = 12;
+  ctx.fillStyle = 'rgba(244,247,255,0.6)';
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  const units = CFG.PX_PER_UNIT
+    ? `  ${Math.floor(Math.min(game.dist, CFG.TRACK_LENGTH) / CFG.PX_PER_UNIT)} / ${Math.round(CFG.TRACK_LENGTH / CFG.PX_PER_UNIT)}`
+    : '';
+  ctx.fillText(`PROGRESS  ${Math.floor(progress * 100)}%${units}`, bx, 20);
+  roundRectPath(ctx, bx, by, bw, bh, 6);
+  ctx.fillStyle = '#1a1f4a';
+  ctx.fill();
+  if (progress > 0) {
+    roundRectPath(ctx, bx, by, Math.max(bh, bw * progress), bh, 6);
+    const pg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    pg.addColorStop(0, COLORS.cyan);
+    pg.addColorStop(1, COLORS.purple);
+    ctx.fillStyle = pg;
+    ctx.fill();
+  }
+  ctx.strokeStyle = 'rgba(0,229,255,0.6)';
+  ctx.lineWidth = 1;
+  roundRectPath(ctx, bx, by, bw, bh, 6);
+  ctx.stroke();
+  ctx.fillStyle = COLORS.white;
+  ctx.fillRect(bx + bw - 3, by - 3, 3, bh + 6); // finish marker
+  // Corner positions on the progress bar.
+  ctx.fillStyle = COLORS.orange;
+  for (const c of game.corners) ctx.fillRect(bx + bw * (c.d / CFG.TRACK_LENGTH) - 1, by + bh + 2, 2, 4);
+  // Checkpoint ticks across the bar.
+  for (const cp of game.checkpoints) {
+    ctx.fillStyle = cp.passed ? (cp.clean ? '#7dffb0' : COLORS.white) : COLORS.cyan;
+    ctx.fillRect(bx + bw * (cp.d / CFG.TRACK_LENGTH) - 1.5, by - 4, 3, bh + 8);
+  }
+  // Gate ticks in their switch colours (green once open).
+  for (const sw of game.switches) {
+    ctx.fillStyle = sw.active ? '#7dffb0' : sw.color;
+    ctx.fillRect(bx + bw * (sw.gate / CFG.TRACK_LENGTH) - 1.5, by - 4, 3, bh + 8);
+  }
+  // Car marker.
+  const mx = bx + bw * progress;
+  ctx.fillStyle = COLORS.white;
+  ctx.beginPath();
+  ctx.moveTo(mx, by - 2); ctx.lineTo(mx - 5, by - 8); ctx.lineTo(mx + 5, by - 8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bottom band behind the rhythm HUD.
+  const bandTop = energyEnabled() ? H - 115 : H - 90;
+  const band = ctx.createLinearGradient(0, bandTop, 0, H);
+  band.addColorStop(0, 'rgba(5,7,26,0)');
+  band.addColorStop(1, 'rgba(5,7,26,0.85)');
+  ctx.fillStyle = band;
+  ctx.fillRect(0, bandTop, W, H - bandTop);
+
+  // Collision allowance (bottom-left): one diamond per hit you can still take.
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.7)';
+  ctx.fillText('HITS', 20, H - 20);
+  for (let i = 0; i < CFG.COLLISION_LIMIT; i++) {
+    const x = 70 + i * 22, y = H - 25;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 9); ctx.lineTo(x + 8, y); ctx.lineTo(x, y + 9); ctx.lineTo(x - 8, y);
+    ctx.closePath();
+    if (i < hitsLeft()) {
+      ctx.fillStyle = COLORS.cyan;
+      ctx.shadowColor = COLORS.cyan;
+      ctx.shadowBlur = 10;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.strokeStyle = 'rgba(255,62,165,0.8)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+  ctx.font = '11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.45)';
+  ctx.fillText(`${game.crashes}/${CFG.COLLISION_LIMIT}`, 72 + CFG.COLLISION_LIMIT * 22, H - 20);
+  ctx.fillText(`N: sound ${audio.muted ? 'off' : 'on'}`, 170, H - 6);
+  ctx.restore();
+
+  drawDriftStatus();
+  drawBeatLane();
+  drawCombo();
+  drawCornerIndicator();
+  drawEnergy();
+  drawTutorial();
+  drawEventPanel();
+  drawLevelBanner();
+
+  // How-to hint during the countdown and the first seconds (non-tutorial levels).
+  if (game.state === STATE.PLAYING && game.songTime < 3 && !game.tutorial) {
+    ctx.save();
+    ctx.globalAlpha = clamp(3 - game.songTime, 0, 1);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = 'rgba(244,247,255,0.9)';
+    ctx.fillText('Tap W / ↑ ON the beat to boost  ·  hold SPACE + steer into marked corners on the beat', W / 2, H / 2 + 10);
+    ctx.restore();
+  }
+}
+
+/** Energy meter (bottom-left) for levels with a resource cap. */
+function drawEnergy() {
+  if (!energyEnabled()) return;
+  const cap = CFG.RESOURCE_CAP;
+  const frac = clamp(game.energy / cap, 0, 1);
+  const low = game.energy <= 20;
+  const x = 84, y = H - 95, w = 150, h = 12;
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.7)';
+  ctx.fillText('ENERGY', 20, y + h / 2);
+  roundRectPath(ctx, x, y, w, h, 6);
+  ctx.fillStyle = '#1a1f4a';
+  ctx.fill();
+  if (frac > 0) {
+    roundRectPath(ctx, x, y, Math.max(h, w * frac), h, 6);
+    const g = ctx.createLinearGradient(x, 0, x + w, 0);
+    if (low) { g.addColorStop(0, COLORS.pink); g.addColorStop(1, COLORS.hotOrange); }
+    else { g.addColorStop(0, COLORS.gold); g.addColorStop(1, COLORS.orange); }
+    ctx.fillStyle = g;
+    ctx.shadowColor = low ? COLORS.pink : COLORS.orange;
+    ctx.shadowBlur = low ? 8 + 10 * Math.abs(Math.sin(game.clock * 8)) : 6;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  ctx.strokeStyle = low ? COLORS.pink : 'rgba(255,201,74,0.7)';
+  ctx.lineWidth = 1;
+  roundRectPath(ctx, x, y, w, h, 6);
+  ctx.stroke();
+  ctx.font = 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = low ? COLORS.pink : COLORS.gold;
+  ctx.fillText(`⚡ ${game.energy}/${cap}`, x + w + 10, y + h / 2);
+  // Recent change (+1 / -2 ...).
+  const d = game.energyDelta;
+  if (d && game.clock - d.t < 0.8) {
+    ctx.globalAlpha = 1 - (game.clock - d.t) / 0.8;
+    ctx.fillStyle = d.v > 0 ? '#7dffb0' : COLORS.pink;
+    ctx.fillText(d.v > 0 ? `+${d.v}` : `${d.v}`, x + w + 92, y + h / 2 - (game.clock - d.t) * 14);
+  }
+  ctx.restore();
+}
+
+/**
+ * Switch / gate warnings and the upcoming rhythm pattern (top centre).
+ * Sits under the tutorial tip when one is showing.
+ */
+function drawEventPanel() {
+  if (game.state !== STATE.PLAYING && game.state !== STATE.PAUSED) return;
+  const tut = game.tutorial;
+  const tipShown = tut && tut.startedAt !== null && tut.index < tut.steps.length;
+  const y = tipShown ? 184 : 122;
+  const x = W / 2 - 230, w = 460, h = 52;
+
+  // 1) A missed switch: its gate will send the car back.
+  const locked = game.switches.find(sw => sw.missed && !sw.active && game.dist < sw.gate);
+  // 2) The next switch within warning range.
+  const nextSw = game.switches.find(sw => !sw.active && game.dist < sw.d + sw.len && sw.d - game.dist < 2200);
+  // 3) A pattern zone ahead or underway.
+  const pt = game.patterns.find(p => game.dist < p.d1 && p.d0 - game.dist < 1800);
+
+  let title, line2, color;
+  if (locked) {
+    title = `⚠ GATE ${locked.index} LOCKED`;
+    line2 = `You will be sent back to the ${locked.name} switch`;
+    color = COLORS.pink;
+  } else if (nextSw) {
+    const onPad = switchPadUnderCar();
+    const lane = nextSw.side < 0 ? 'LEFT' : 'RIGHT';
+    title = `⚡ SWITCH ${nextSw.index}: ${nextSw.name} PAD · ${lane} LANE`;
+    if (onPad && onPad.sw === nextSw && !onPad.decoy) line2 = 'ON THE PAD — TAP W ON THE BEAT NOW!';
+    else if (onPad && onPad.decoy) line2 = 'DECOY PAD — move to the other lane!';
+    else line2 = `${Math.max(0, Math.round((nextSw.d - game.dist) / CFG.PX_PER_UNIT))} units ahead · tap on the beat while on the pad`;
+    color = onPad && onPad.decoy ? COLORS.pink : nextSw.color;
+  } else if (pt) {
+    drawPatternBar(x, y, w, h, pt);
+    return;
+  } else {
+    return;
+  }
+
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 10);
+  ctx.fillStyle = 'rgba(5,7,26,0.85)';
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10 + 12 * game.beatFlash;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(title, W / 2, y + 17);
+  ctx.fillStyle = COLORS.white;
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(line2, W / 2, y + 37);
+  ctx.restore();
+}
+
+/** Upcoming pattern beats as a row of TAP / DRIFT boxes. */
+function drawPatternBar(x, y, w, h, pt) {
+  const I = beatInterval();
+  const inside = game.dist >= pt.d0;
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 10);
+  ctx.fillStyle = 'rgba(5,7,26,0.85)';
+  ctx.fill();
+  ctx.strokeStyle = COLORS.cyan;
+  ctx.shadowColor = COLORS.cyan;
+  ctx.shadowBlur = inside ? 12 + 12 * game.beatFlash : 6;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = COLORS.cyan;
+  ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText('PATTERN', x + 14, y + 18);
+  ctx.font = 'bold 11px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = 'rgba(244,247,255,0.7)';
+  ctx.fillText(inside ? 'NOW' : 'AHEAD', x + 14, y + 36);
+
+  const first = Math.max(0, Math.ceil((game.songTime - CFG.GOOD_WINDOW) / I));
+  const bx0 = x + 96, bw = 54, gap = 6;
+  for (let i = 0; i < 6; i++) {
+    const k = first + i;
+    const action = projectedAction(k);
+    const bx = bx0 + i * (bw + gap);
+    const res = game.judged.get(k);
+    roundRectPath(ctx, bx, y + 10, bw, h - 20, 6);
+    if (!action) {
+      ctx.strokeStyle = 'rgba(244,247,255,0.2)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(244,247,255,0.35)';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+      ctx.fillText('free', bx + bw / 2, y + h / 2);
+      continue;
+    }
+    const color = action === 'A' ? COLORS.cyan : COLORS.purple;
+    ctx.fillStyle = i === 0 ? color : 'rgba(26,31,74,0.9)';
+    ctx.globalAlpha = i === 0 ? 0.35 + 0.5 * game.beatFlash : 1;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = res === 'perfect' || res === 'good' ? '#7dffb0' : res ? COLORS.pink : color;
+    ctx.lineWidth = i === 0 ? 3 : 1.5;
+    ctx.stroke();
+    ctx.fillStyle = COLORS.white;
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillText(action === 'A' ? '▲ TAP' : '⟲ DRIFT', bx + bw / 2, y + h / 2);
+  }
+  ctx.restore();
+}
+
+/** Current tutorial tip (below the corner warning), with a step counter. */
+function drawTutorial() {
+  const tut = game.tutorial;
+  if (!tut || tut.startedAt === null || tut.index >= tut.steps.length) return;
+  if (game.state !== STATE.PLAYING && game.state !== STATE.PAUSED) return;
+  const step = tut.steps[tut.index];
+  const age = game.songTime - tut.startedAt;
+  const x = W / 2 - 300, y = 122, w = 600, h = 54;
+  ctx.save();
+  ctx.globalAlpha = clamp(age * 4, 0, 1);
+  roundRectPath(ctx, x, y, w, h, 12);
+  ctx.fillStyle = 'rgba(12,10,46,0.9)';
+  ctx.fill();
+  ctx.strokeStyle = COLORS.gold;
+  ctx.shadowColor = COLORS.gold;
+  ctx.shadowBlur = 10 + 8 * game.beatFlash;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  // Step badge.
+  roundRectPath(ctx, x + 12, y + 14, 58, 26, 8);
+  ctx.fillStyle = COLORS.gold;
+  ctx.fill();
+  ctx.fillStyle = COLORS.deepNavy;
+  ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`TIP ${tut.index + 1}/${tut.steps.length}`, x + 41, y + 28);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.white;
+  ctx.font = 'bold 17px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(step.text, x + 84, y + 19);
+  ctx.fillStyle = 'rgba(244,247,255,0.72)';
+  ctx.font = '13px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillText(step.sub, x + 84, y + 39);
+  ctx.restore();
+}
+
+/** Level name card during the countdown. */
+function drawLevelBanner() {
+  if (game.state !== STATE.PLAYING || game.songTime > 0.4) return;
+  const lvl = currentLevel();
+  ctx.save();
+  ctx.globalAlpha = clamp((0.4 - game.songTime) * 3, 0, 1);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif';
+  ctx.fillStyle = COLORS.orange;
+  ctx.fillText(`LEVEL ${lvl.id}  ·  ${CFG.BPM} BPM`, W / 2, 320);
+  ctx.font = 'italic 900 40px "Arial Black", Impact, sans-serif';
+  ctx.fillStyle = COLORS.cyan;
+  ctx.shadowColor = COLORS.purple;
+  ctx.shadowBlur = 20;
+  ctx.fillText(lvl.name, W / 2, 354);
+  ctx.restore();
+}
+
+function drawDim(alpha) {
+  ctx.fillStyle = `rgba(5,7,26,${alpha})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawPanel(x, y, w, h, color) {
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 16);
+  ctx.fillStyle = 'rgba(12,10,46,0.94)';
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 30;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawHeading(text, y, color, size = 52) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `italic 900 ${size}px "Arial Black", Impact, sans-serif`;
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 22;
+  ctx.fillText(text, W / 2, y);
+  ctx.restore();
+}
+
+function drawCenteredText(text, y, color, font) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = font;
+  ctx.fillStyle = color;
+  ctx.fillText(text, W / 2, y);
+  ctx.restore();
+}
+
+/** Title screen drawn over the attract-mode race. */
+function drawTitleScreen() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(5,7,26,0.92)');
+  g.addColorStop(0.55, 'rgba(5,7,26,0.72)');
+  g.addColorStop(1, 'rgba(5,7,26,0.9)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Logo (pulses with the tempo).
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'italic 900 100px "Arial Black", Impact, sans-serif';
+  const tg = ctx.createLinearGradient(200, 0, 760, 0);
+  tg.addColorStop(0, COLORS.cyan);
+  tg.addColorStop(0.55, COLORS.purple);
+  tg.addColorStop(1, COLORS.orange);
+  ctx.shadowColor = COLORS.purple;
+  ctx.shadowBlur = 24 + 20 * game.beatFlash;
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = COLORS.deepNavy;
+  ctx.strokeText('BEAT RACER', W / 2, 128);
+  ctx.fillStyle = tg;
+  ctx.fillText('BEAT RACER', W / 2, 128);
+  ctx.restore();
+
+  // Speed chevrons under the logo.
+  ctx.save();
+  ctx.fillStyle = COLORS.orange;
+  for (let i = 0; i < 7; i++) {
+    const x = W / 2 - 105 + i * 30 + ((game.clock * 60) % 30);
+    ctx.globalAlpha = 0.25 + 0.75 * (i / 6);
+    ctx.beginPath();
+    ctx.moveTo(x, 182); ctx.lineTo(x + 12, 190); ctx.lineTo(x, 198);
+    ctx.lineTo(x + 6, 190); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  drawCenteredText('ACCELERATE · DRIFT · FEEL THE BEAT', 222, COLORS.orange, 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('Boost by tapping on the beat. Drift into marked corners on the beat.', 258, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText(`Level 1 · ${LEVELS[0].name} teaches the basics. Level 2 · ${LEVELS[1].name} adds energy, switches and gates.`, 284, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+
+  if (Math.floor(game.clock * 2) % 2 === 0) {
+    drawCenteredText('ENTER: choose a level  ·  1 / 2: jump straight in  ·  sound on recommended', 394, 'rgba(0,229,255,0.8)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+
+  // Controls card.
+  drawPanel(150, 418, 660, 150, COLORS.cyan);
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  const rows = [
+    ['KEYBOARD', 'MOUSE / TOUCH'],
+    ['W / ↑   Tap on the beat to boost', 'Move pointer   Steer'],
+    ['A D / ← →   Steer      S / ↓   Brake', 'Left click / tap   Beat boost'],
+    ['SPACE + steer   Drift at marked corners', 'Right button   Drift'],
+    ['P / ESC Pause   R Restart   N Sound', 'Buttons: ♪ sound · II pause · ↻ restart']
+  ];
+  rows.forEach((r, i) => {
+    const y = 444 + i * 27;
+    ctx.font = i === 0 ? 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif' : '14px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = i === 0 ? COLORS.cyan : 'rgba(244,247,255,0.88)';
+    ctx.textAlign = 'left';
+    ctx.fillText(r[0], 176, y);
+    ctx.fillStyle = i === 0 ? COLORS.purple : 'rgba(244,247,255,0.88)';
+    ctx.fillText(r[1], 500, y);
+  });
+  ctx.restore();
+}
+
+function drawPauseScreen() {
+  drawPanel(290, 130, 380, 350, COLORS.cyan);
+  drawHeading('PAUSED', 176, COLORS.cyan);
+  drawCenteredText('P / ESC resume · R restart · L levels', 458, 'rgba(244,247,255,0.7)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+function drawEndScreen() {
+  const win = game.state === STATE.WIN;
+  const color = win ? COLORS.cyan : COLORS.pink;
+  const s = game.stats;
+  const lvl = currentLevel();
+  const font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  const small = '14px "Trebuchet MS", "Segoe UI", sans-serif';
+  const sub = 'rgba(244,247,255,0.9)';
+  if (win && !hasNextLevel()) {
+    drawFinalVictory();
+    return;
+  }
+  drawPanel(270, 108, 420, 395, win ? COLORS.gold : color);
+
+  let heading = 'FINISH!';
+  if (win && hasNextLevel()) heading = 'LEVEL COMPLETE';
+  else if (!win) heading = { time: 'TIME UP', energy: 'OUT OF ENERGY', crash: 'WRECKED' }[game.loseReason] || 'WRECKED';
+  if (win) {
+    drawHeading(heading, 152, color, heading.length > 10 ? 42 : 52);
+  } else {
+    // Glitched heading for a loss: offset cyan/pink copies that jitter.
+    const j = Math.sin(game.clock * 37) > 0.6 ? 4 : 1;
+    ctx.save();
+    ctx.globalAlpha = 0.6;
+    ctx.translate(-j, 0);
+    drawHeading(heading, 152, COLORS.cyan, heading.length > 10 ? 42 : 52);
+    ctx.translate(2 * j, 1);
+    drawHeading(heading, 152, COLORS.hotOrange, heading.length > 10 ? 42 : 52);
+    ctx.restore();
+    drawHeading(heading, 152, color, heading.length > 10 ? 42 : 52);
+  }
+  drawCenteredText(`LEVEL ${lvl.id}  ·  ${lvl.name}`, 192, COLORS.orange, 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif');
+
+  if (win) {
+    drawCenteredText(`Final score  ${Math.floor(game.score)}`, 232, COLORS.cyan, 'bold 26px "Trebuchet MS", "Segoe UI", sans-serif');
+    drawCenteredText(`Max combo  ${s.maxCombo}   ·   Elapsed time  ${formatTime(game.finalTime)}`, 270, sub, font);
+    drawCenteredText(`Finish bonus  +${game.finishBonus}`, 300, COLORS.orange, 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif');
+  } else {
+    const why = {
+      time: 'The timer ran out before the finish line.',
+      energy: 'Energy hit zero and the car stalled before the finish.',
+      crash: `Collision limit exceeded (${game.crashes} hits, limit ${CFG.COLLISION_LIMIT}).`
+    }[game.loseReason] || 'Race over.';
+    drawCenteredText(why, 226, sub, '16px "Trebuchet MS", "Segoe UI", sans-serif');
+    drawCenteredText(`Reached ${Math.floor(clamp(game.dist / CFG.TRACK_LENGTH, 0, 1) * 100)}% in ${formatTime(game.finalTime)}`, 258, COLORS.orange, font);
+    drawCenteredText(`Score  ${Math.floor(game.score)}   ·   Max combo  ${s.maxCombo}`, 292, COLORS.cyan, 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+  drawCenteredText(`PERFECT ${s.perfect}  ·  GOOD ${s.good}  ·  MISS ${s.miss}`, 336, sub, small);
+  const cps = game.checkpoints.length
+    ? `  ·  Clean checkpoints ${game.checkpoints.filter(c => c.clean).length}/${game.checkpoints.length}`
+    : '';
+  const sws = game.switches.length ? `  ·  Switches ${game.switches.filter(sw => sw.active).length}/${game.switches.length}` : '';
+  drawCenteredText(`Drifts ${s.drifts}/${game.corners.length}${cps}${sws}`, 358, sub, small);
+  if (energyEnabled()) {
+    drawCenteredText(`Energy left ${game.energy}/${CFG.RESOURCE_CAP}  ·  Pattern hits ${s.patternHits}`, 380, COLORS.gold, small);
+  }
+  const hint = win ? 'ENTER: continue  ·  R: restart  ·  ESC: menu' : 'R / ENTER: retry  ·  L: levels  ·  ESC: menu';
+  drawCenteredText(hint, 412, 'rgba(244,247,255,0.55)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** Red tint and scanlines so a loss looks clearly different from a win. */
+function drawLoseTint() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(70,0,25,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  for (let y = (game.clock * 40) % 4; y < H; y += 4) ctx.fillRect(0, y, W, 1.5);
+  ctx.restore();
+}
+
+/** Warm golden glow behind a win. */
+function drawWinGlow() {
+  ctx.save();
+  const g = ctx.createRadialGradient(W / 2, H / 2 - 40, 40, W / 2, H / 2 - 40, 520);
+  g.addColorStop(0, 'rgba(255,201,74,0.22)');
+  g.addColorStop(1, 'rgba(5,7,26,0.6)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+}
+
+/** Canvas-drawn trophy for the final victory screen. */
+function drawTrophy(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.shadowColor = COLORS.gold;
+  ctx.shadowBlur = 24;
+  const g = ctx.createLinearGradient(-30, 0, 30, 0);
+  g.addColorStop(0, '#b8860b');
+  g.addColorStop(0.5, '#ffe08a');
+  g.addColorStop(1, '#b8860b');
+  ctx.fillStyle = g;
+  ctx.beginPath();                       // cup
+  ctx.moveTo(-28, -30);
+  ctx.lineTo(28, -30);
+  ctx.quadraticCurveTo(28, 8, 0, 14);
+  ctx.quadraticCurveTo(-28, 8, -28, -30);
+  ctx.fill();
+  ctx.lineWidth = 5;                     // handles
+  ctx.strokeStyle = '#e0b040';
+  ctx.beginPath(); ctx.arc(-30, -16, 10, Math.PI * 0.5, Math.PI * 1.5); ctx.stroke();
+  ctx.beginPath(); ctx.arc(30, -16, 10, -Math.PI * 0.5, Math.PI * 0.5); ctx.stroke();
+  ctx.fillRect(-5, 12, 10, 14);           // stem
+  ctx.fillRect(-18, 26, 36, 8);           // base
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = COLORS.deepNavy;
+  ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('★', 0, -12);
+  ctx.restore();
+}
+
+/** Final victory: shown after clearing the last level. */
+function drawFinalVictory() {
+  drawPanel(250, 70, 460, 445, COLORS.gold);
+  drawTrophy(W / 2, 128, 1 + 0.05 * game.beatFlash + 0.03 * Math.sin(game.clock * 4));
+  drawHeading('CHAMPION!', 192, COLORS.gold, 50);
+  drawCenteredText('ALL LEVELS CLEARED · NEON CIRCUIT CONQUERED', 230, COLORS.cyan, 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif');
+  const sub = 'rgba(244,247,255,0.9)';
+  let total = 0;
+  LEVELS.forEach((lvl, i) => {
+    const r = game.results[i];
+    if (r) total += r.score;
+    const line = r
+      ? `Level ${lvl.id} · ${lvl.name}:  ${r.score} pts · ${formatTime(r.time)} · combo ${r.maxCombo}`
+      : `Level ${lvl.id} · ${lvl.name}:  not cleared this session`;
+    drawCenteredText(line, 266 + i * 24, r ? sub : 'rgba(244,247,255,0.45)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+  });
+  drawCenteredText(`TOTAL SCORE  ${total}`, 336, COLORS.gold, 'bold 26px "Trebuchet MS", "Segoe UI", sans-serif');
+  const s = game.stats;
+  drawCenteredText(`This run: PERFECT ${s.perfect} · GOOD ${s.good} · MISS ${s.miss} · energy left ${game.energy ?? '-'}`, 372, sub, '13px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('ENTER: level select  ·  R: replay  ·  ESC: menu', 424, 'rgba(244,247,255,0.55)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** Level selection: one card per level with its rules and best score. */
+function drawLevelSelect() {
+  drawDim(0.72);
+  drawHeading('SELECT LEVEL', 80, COLORS.cyan, 44);
+  const best = loadBest();
+  const cards = [
+    { b: BUTTONS.find(b => b.id === 'card1'), lvl: LEVELS[0], lines: [
+      'Tutorial course with tips as you drive', '3 checkpoints · 3 corners · wide road', 'Forgiving timing: ±120 / ±240 ms'] },
+    { b: BUTTONS.find(b => b.id === 'card2'), lvl: LEVELS[1], lines: [
+      '100 energy: taps cost 2, drifts cost 5', '3 beat switches open 3 gates', 'Pattern zones · tight timing ±80 / ±160 ms'] }
+  ];
+  cards.forEach(({ b, lvl, lines }, i) => {
+    const sel = game.selectIndex === i;
+    const th = THEMES[lvl.theme];
+    const lift = sel ? -4 : 0;
+    ctx.save();
+    roundRectPath(ctx, b.x, b.y + lift, b.w, b.h, 16);
+    const g = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
+    g.addColorStop(0, th.bgTop);
+    g.addColorStop(1, 'rgba(5,7,26,0.95)');
+    ctx.fillStyle = g;
+    ctx.shadowColor = sel ? th.edge : 'transparent';
+    ctx.shadowBlur = sel ? 28 + 10 * game.beatFlash : 0;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = sel ? 3 : 1.5;
+    ctx.strokeStyle = sel ? th.edge : 'rgba(244,247,255,0.25)';
+    ctx.stroke();
+    // Mini road preview in the level's colours.
+    ctx.save();
+    roundRectPath(ctx, b.x + 16, b.y + lift + 16, b.w - 32, 92, 10);
+    ctx.clip();
+    ctx.fillStyle = th.bgBottom;
+    ctx.fillRect(b.x + 16, b.y + lift + 16, b.w - 32, 92);
+    for (let yy = 0; yy < 92; yy += 3) {
+      const cx = b.x + b.w / 2 + Math.sin((yy + game.clock * 120) * 0.03 + i) * 40;
+      const dd = yy + game.clock * 200;
+      ctx.fillStyle = th.road;
+      ctx.fillRect(cx - 50, b.y + lift + 16 + yy, 100, 3);
+      ctx.fillStyle = (Math.floor(dd / 12) & 1) ? th.rumbleA : th.rumbleB;
+      ctx.fillRect(cx - 56, b.y + lift + 16 + yy, 6, 3);
+      ctx.fillRect(cx + 50, b.y + lift + 16 + yy, 6, 3);
+    }
+    ctx.restore();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = th.accent;
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillText(`LEVEL ${lvl.id}  ·  ${th.name}`, b.x + 20, b.y + lift + 132);
+    ctx.fillStyle = COLORS.white;
+    ctx.font = 'italic 900 26px "Arial Black", Impact, sans-serif';
+    ctx.fillText(lvl.name, b.x + 20, b.y + lift + 162);
+    const st = lvl.settings;
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = COLORS.cyan;
+    ctx.fillText(`${st.BPM} BPM · ${st.TIME_LIMIT}s · ${st.TRACK_LENGTH / st.PX_PER_UNIT} units · ${st.COLLISION_LIMIT} hits`, b.x + 20, b.y + lift + 186);
+    ctx.font = '13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = 'rgba(244,247,255,0.85)';
+    lines.forEach((l, k) => ctx.fillText('• ' + l, b.x + 20, b.y + lift + 212 + k * 20));
+    const rec = best[String(lvl.id)];
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = rec ? COLORS.gold : 'rgba(244,247,255,0.4)';
+    ctx.fillText(rec ? `★ BEST ${rec.score} pts · ${formatTime(rec.time)}` : 'No best score yet', b.x + 20, b.y + lift + 292);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = sel ? th.edge : 'rgba(244,247,255,0.5)';
+    ctx.fillText(sel ? 'ENTER / CLICK ▶' : `PRESS ${lvl.id}`, b.x + b.w - 20, b.y + lift + 292);
+    ctx.restore();
+  });
+  drawCenteredText('← → choose · ENTER start · ESC back', 540, 'rgba(244,247,255,0.6)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** The current goal in one line, under the top bar (left). */
+function drawObjective() {
+  let text;
+  if (game.songTime < 0) text = 'Get ready: tap on the beat after GO';
+  else {
+    const sw = game.switches.find(s2 => !s2.active);
+    if (sw) text = `Open GATE ${sw.index}: ${sw.name} pad (${sw.side < 0 ? 'left' : 'right'}) on the beat`;
+    else if (game.checkpoints.some(c => !c.passed)) {
+      const done = game.checkpoints.filter(c => c.passed).length;
+      text = `Reach the finish · checkpoints ${done}/${game.checkpoints.length}`;
+    } else text = 'Cross the FINISH line!';
+    if (energyEnabled() && game.energy <= 20) text = `LOW ENERGY · ${text}`;
+  }
+  ctx.save();
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  const w = Math.min(316, ctx.measureText(text).width + 66);
+  roundRectPath(ctx, 10, 66, w, 24, 8);
+  ctx.fillStyle = 'rgba(5,7,26,0.78)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,229,255,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = COLORS.gold;
+  ctx.fillText('GOAL', 20, 78);
+  ctx.fillStyle = energyEnabled() && game.energy <= 20 ? COLORS.pink : COLORS.white;
+  let shown = text;
+  while (ctx.measureText(shown).width > w - 66 && shown.length > 4) shown = shown.slice(0, -2);
+  if (shown !== text) shown += '…';
+  ctx.fillText(shown, 58, 78);
+  ctx.restore();
+}
+
+/** 0..1 eased progress of the current screen's entrance animation. */
+function screenIntro() {
+  const k = clamp((game.clock - game.stateChangedAt) / 0.3, 0, 1);
+  return 1 - Math.pow(1 - k, 3);
+}
+
+/** Draw `fn` with a fade + scale-in entrance (overlay screens and their buttons). */
+function withIntro(fn) {
+  const e = screenIntro();
+  ctx.save();
+  ctx.globalAlpha = e;
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(0.92 + 0.08 * e, 0.92 + 0.08 * e);
+  ctx.translate(-W / 2, -H / 2);
+  fn();
+  ctx.restore();
+}
+
+/** Draw one full frame: world, then state-specific UI. */
+function render() {
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  if (game.shake > 0) {
+    const m = game.shake * 16;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  drawBackground();
+  drawScenery();
+  drawRoad();
+  drawCornerMarkers();
+  drawPatternZones();
+  drawSwitches();
+  drawCheckpoints();
+  drawGates();
+  drawTrackLine(0, 'START', COLORS.cyan);
+  drawTrackLine(CFG.TRACK_LENGTH, 'FINISH', COLORS.orange);
+  if (!isMenuState()) drawObstacles();
+  drawParticles('ground');
+  drawCar();
+  drawParticles('air');
+  drawSpeedLines();
+  ctx.restore();
+
+  if (game.state === STATE.PLAYING) {
+    drawBeatVignette();
+    drawFeedbackFx();
+  }
+  drawMessages();
+
+  const overlayButtons = () => visibleButtons().filter(b => !b.hud).forEach(drawButton);
+  switch (game.state) {
+    case STATE.TITLE:
+      withIntro(() => { drawTitleScreen(); overlayButtons(); });
+      break;
+    case STATE.LEVEL_SELECT:
+      withIntro(() => { drawLevelSelect(); overlayButtons(); });
+      break;
+    case STATE.PLAYING:
+      drawHUD();
+      drawObjective();
+      break;
+    case STATE.PAUSED:
+      drawHUD();
+      drawDim(0.55 * screenIntro());
+      withIntro(() => { drawPauseScreen(); overlayButtons(); });
+      break;
+    case STATE.WIN:
+      drawHUD();
+      drawWinGlow();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+    case STATE.LOSE:
+      drawHUD();
+      drawLoseTint();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+  }
+  visibleButtons().filter(b => b.hud).forEach(drawButton);
+
+  // Screen transition: a quick fade from dark whenever the state changes.
+  const fade = 1 - clamp((game.clock - game.stateChangedAt) / 0.25, 0, 1);
+  if (fade > 0 && game.state !== STATE.PAUSED && game.prevStateBefore !== STATE.PAUSED) {
+    ctx.fillStyle = `rgba(5,7,26,${0.7 * fade})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ---------------------------------------------------------------------
+// Input events
+// ---------------------------------------------------------------------
+/** One-shot key actions (start, pause, restart, menu, mute). */
+function handleKeyAction(code) {
+  if (game.state !== STATE.PAUSED) ensureAudio(); // key presses are user gestures
+  if (code === 'KeyN') { toggleMute(); return; }
+  switch (game.state) {
+    case STATE.TITLE:
+      if (code === 'Enter' || code === 'Space') openLevelSelect();
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      break;
+    case STATE.LEVEL_SELECT:
+      if (code === 'ArrowLeft' || code === 'KeyA') game.selectIndex = 0;
+      else if (code === 'ArrowRight' || code === 'KeyD') game.selectIndex = 1;
+      else if (code === 'Enter' || code === 'Space') startLevel(game.selectIndex);
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      else if (code === 'Escape' || code === 'Backspace') goToTitle();
+      break;
+    case STATE.PLAYING:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      break;
+    case STATE.PAUSED:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'KeyM') goToTitle();
+      break;
+    case STATE.WIN:
+    case STATE.LOSE:
+      if (code === 'Enter' && game.state === STATE.WIN && hasNextLevel()) continueToNextLevel();
+      else if (code === 'Enter' && game.state === STATE.WIN) openLevelSelect();
+      else if (code === 'Enter' || code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'Escape' || code === 'KeyM') goToTitle();
+      break;
+  }
+}
+
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (STEER_KEYS.has(e.code)) mouse.active = false; // keyboard takes over steering
+  if (e.repeat) return; // holding a key never re-triggers a beat action
+  // Rhythm actions are queued only if the race was already running.
+  if (ACCEL_KEYS.has(e.code)) queueAction('accel', e);
+  else if (e.code === 'Space') queueAction('drift', e);
+  handleKeyAction(e.code);
+});
+
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+});
+
+/** Convert a pointer event to logical 960x600 coordinates. */
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+
+function updateCursor() {
+  if (buttonAt(mouse.x, mouse.y)) canvas.style.cursor = 'pointer';
+  else canvas.style.cursor = game.state === STATE.PLAYING ? 'crosshair' : 'default';
+}
+
+canvas.addEventListener('pointermove', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  if (game.state === STATE.LEVEL_SELECT) {
+    const b = buttonAt(p.x, p.y);
+    if (b && b.id === 'card1') game.selectIndex = 0;
+    if (b && b.id === 'card2') game.selectIndex = 1;
+  }
+  if (game.state === STATE.PLAYING) mouse.active = true;
+  updateCursor();
+});
+
+canvas.addEventListener('pointerdown', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  const b = buttonAt(p.x, p.y);
+  if (b) {
+    b.pressedAt = game.clock;
+    if (game.state !== STATE.PAUSED) ensureAudio(); // a click is a user gesture
+    sfx('ui');
+    b.action();
+    updateCursor();
+    return;
+  }
+  if (game.state === STATE.PLAYING) {
+    mouse.active = true;
+    if (e.button === 2) {
+      mouse.drift = true;
+      queueAction('drift', e);
+    } else {
+      queueAction('accel', e); // left click / tap = one beat boost
+    }
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+
+canvas.addEventListener('pointerup', e => {
+  if (e.button === 2) mouse.drift = false;
+});
+
+canvas.addEventListener('pointercancel', () => {
+  mouse.drift = false;
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/** Auto-pause and release all inputs when the window loses focus. */
+function releaseInputsAndPause() {
+  keys.clear();
+  mouse.drift = false;
+  if (game.state === STATE.PLAYING) togglePause();
+}
+window.addEventListener('blur', releaseInputsAndPause);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseInputsAndPause();
+});
+
+// ---------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------
+let lastTime = performance.now();
+
+/**
+ * requestAnimationFrame loop with clamped delta time (seconds). The song
+ * clock advances by this delta, so rhythm timing is frame-rate independent.
+ */
+function frame(now) {
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  lastFrameNow = now;
+  dt = clamp(dt, 0, 0.05); // avoid huge jumps after tab switches
+  update(dt);
+  if (game.state !== game.prevState) {
+    game.prevStateBefore = game.prevState;
+    game.prevState = game.state;
+    game.stateChangedAt = game.clock;
+  }
+  render();
+  requestAnimationFrame(frame);
+}
+
+goToTitle(); // loads Level 1 settings and track for the attract mode
+requestAnimationFrame(frame);
+
+// Debug/testing handle (handy for automated QA checks).
+window.__beatRacer = {
+  game, STATE, CFG, LEVELS, audio, inputQueue,
+  restartRace, startLevel, continueToNextLevel, togglePause, goToTitle, beatInterval, roadCenter,
+  patternAt, projectedAction, switchPadUnderCar
+};
+</script>
+</body>
+</html>
