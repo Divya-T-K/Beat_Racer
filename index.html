@@ -4216,6 +4216,34 @@ document.addEventListener('visibilitychange', () => {
 // ---------------------------------------------------------------------
 let lastTime = performance.now();
 
+/**
+ * requestAnimationFrame loop with clamped delta time (seconds). The song
+ * clock advances by this delta, so rhythm timing is frame-rate independent.
+ */
+function frame(now) {
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  lastFrameNow = now;
+  dt = clamp(dt, 0, 0.05); // avoid huge jumps after tab switches
+  update(dt);
+  if (game.state !== game.prevState) {
+    game.prevStateBefore = game.prevState;
+    game.prevState = game.state;
+    game.stateChangedAt = game.clock;
+  }
+  render();
+  requestAnimationFrame(frame);
+}
 
+goToTitle(); // loads Level 1 settings and track for the attract mode
+requestAnimationFrame(frame);
 
-
+// Debug/testing handle (handy for automated QA checks).
+window.__beatRacer = {
+  game, STATE, CFG, LEVELS, audio, inputQueue,
+  restartRace, startLevel, continueToNextLevel, togglePause, goToTitle, openLevelSelect, beatInterval, roadCenter,
+  patternAt, projectedAction, switchPadUnderCar
+};
+</script>
+</body>
+</html>
