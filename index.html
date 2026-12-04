@@ -3677,4 +3677,412 @@ function drawCenteredText(text, y, color, font) {
   ctx.restore();
 }
 
+/** Title screen drawn over the attract-mode race. */
+function drawTitleScreen() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(5,7,26,0.92)');
+  g.addColorStop(0.55, 'rgba(5,7,26,0.72)');
+  g.addColorStop(1, 'rgba(5,7,26,0.9)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Logo (pulses with the tempo).
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'italic 900 100px "Arial Black", Impact, sans-serif';
+  const tg = ctx.createLinearGradient(200, 0, 760, 0);
+  tg.addColorStop(0, COLORS.cyan);
+  tg.addColorStop(0.55, COLORS.purple);
+  tg.addColorStop(1, COLORS.orange);
+  ctx.shadowColor = COLORS.purple;
+  ctx.shadowBlur = 24 + 20 * game.beatFlash;
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = COLORS.deepNavy;
+  ctx.strokeText('BEAT RACER', W / 2, 128);
+  ctx.fillStyle = tg;
+  ctx.fillText('BEAT RACER', W / 2, 128);
+  ctx.restore();
+
+  // Speed chevrons under the logo.
+  ctx.save();
+  ctx.fillStyle = COLORS.orange;
+  for (let i = 0; i < 7; i++) {
+    const x = W / 2 - 105 + i * 30 + ((game.clock * 60) % 30);
+    ctx.globalAlpha = 0.25 + 0.75 * (i / 6);
+    ctx.beginPath();
+    ctx.moveTo(x, 182); ctx.lineTo(x + 12, 190); ctx.lineTo(x, 198);
+    ctx.lineTo(x + 6, 190); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  drawCenteredText('ACCELERATE · DRIFT · FEEL THE BEAT', 222, COLORS.orange, 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('Boost by tapping on the beat. Drift into marked corners on the beat.', 258, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText(`Level 1 · ${LEVELS[0].name} teaches the basics. Level 2 · ${LEVELS[1].name} adds energy, switches and gates.`, 284, 'rgba(244,247,255,0.88)', '17px "Trebuchet MS", "Segoe UI", sans-serif');
+
+  if (Math.floor(game.clock * 2) % 2 === 0) {
+    drawCenteredText('ENTER: choose a level  ·  1 / 2: jump straight in  ·  sound on recommended', 394, 'rgba(0,229,255,0.8)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+
+  // Controls card.
+  drawPanel(150, 418, 660, 150, COLORS.cyan);
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  const rows = [
+    ['KEYBOARD', 'MOUSE / TOUCH'],
+    ['W / ↑   Tap on the beat to boost', 'Move pointer   Steer'],
+    ['A D / ← →   Steer      S / ↓   Brake', 'Left click / tap   Beat boost'],
+    ['SPACE + steer   Drift at marked corners', 'Right button   Drift'],
+    ['P / ESC Pause   R Restart   N Sound', 'Buttons: ♪ sound · II pause · ↻ restart']
+  ];
+  rows.forEach((r, i) => {
+    const y = 444 + i * 27;
+    ctx.font = i === 0 ? 'bold 14px "Trebuchet MS", "Segoe UI", sans-serif' : '14px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = i === 0 ? COLORS.cyan : 'rgba(244,247,255,0.88)';
+    ctx.textAlign = 'left';
+    ctx.fillText(r[0], 176, y);
+    ctx.fillStyle = i === 0 ? COLORS.purple : 'rgba(244,247,255,0.88)';
+    ctx.fillText(r[1], 500, y);
+  });
+  ctx.restore();
+}
+
+function drawPauseScreen() {
+  drawPanel(290, 130, 380, 350, COLORS.cyan);
+  drawHeading('PAUSED', 176, COLORS.cyan);
+  drawCenteredText('P / ESC resume · R restart · L levels', 458, 'rgba(244,247,255,0.7)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+function drawEndScreen() {
+  const win = game.state === STATE.WIN;
+  const color = win ? COLORS.cyan : COLORS.pink;
+  const s = game.stats;
+  const lvl = currentLevel();
+  const font = 'bold 18px "Trebuchet MS", "Segoe UI", sans-serif';
+  const small = '14px "Trebuchet MS", "Segoe UI", sans-serif';
+  const sub = 'rgba(244,247,255,0.9)';
+  if (win && !hasNextLevel()) {
+    drawFinalVictory();
+    return;
+  }
+  drawPanel(270, 108, 420, 395, win ? COLORS.gold : color);
+
+  let heading = 'FINISH!';
+  if (win && hasNextLevel()) heading = 'LEVEL COMPLETE';
+  else if (!win) heading = { time: 'TIME UP', energy: 'OUT OF ENERGY', crash: 'WRECKED' }[game.loseReason] || 'WRECKED';
+  if (win) {
+    drawHeading(heading, 152, color, heading.length > 10 ? 42 : 52);
+  } else {
+    // Glitched heading for a loss: offset cyan/pink copies that jitter.
+    const j = Math.sin(game.clock * 37) > 0.6 ? 4 : 1;
+    ctx.save();
+    ctx.globalAlpha = 0.6;
+    ctx.translate(-j, 0);
+    drawHeading(heading, 152, COLORS.cyan, heading.length > 10 ? 42 : 52);
+    ctx.translate(2 * j, 1);
+    drawHeading(heading, 152, COLORS.hotOrange, heading.length > 10 ? 42 : 52);
+    ctx.restore();
+    drawHeading(heading, 152, color, heading.length > 10 ? 42 : 52);
+  }
+  drawCenteredText(`LEVEL ${lvl.id}  ·  ${lvl.name}`, 192, COLORS.orange, 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif');
+
+  if (win) {
+    drawCenteredText(`Final score  ${Math.floor(game.score)}`, 232, COLORS.cyan, 'bold 26px "Trebuchet MS", "Segoe UI", sans-serif');
+    drawCenteredText(`Max combo  ${s.maxCombo}   ·   Elapsed time  ${formatTime(game.finalTime)}`, 270, sub, font);
+    drawCenteredText(`Finish bonus  +${game.finishBonus}`, 300, COLORS.orange, 'bold 16px "Trebuchet MS", "Segoe UI", sans-serif');
+  } else {
+    const why = {
+      time: 'The timer ran out before the finish line.',
+      energy: 'Energy hit zero and the car stalled before the finish.',
+      crash: `Collision limit exceeded (${game.crashes} hits, limit ${CFG.COLLISION_LIMIT}).`
+    }[game.loseReason] || 'Race over.';
+    drawCenteredText(why, 226, sub, '16px "Trebuchet MS", "Segoe UI", sans-serif');
+    drawCenteredText(`Reached ${Math.floor(clamp(game.dist / CFG.TRACK_LENGTH, 0, 1) * 100)}% in ${formatTime(game.finalTime)}`, 258, COLORS.orange, font);
+    drawCenteredText(`Score  ${Math.floor(game.score)}   ·   Max combo  ${s.maxCombo}`, 292, COLORS.cyan, 'bold 20px "Trebuchet MS", "Segoe UI", sans-serif');
+  }
+  drawCenteredText(`PERFECT ${s.perfect}  ·  GOOD ${s.good}  ·  MISS ${s.miss}`, 336, sub, small);
+  const cps = game.checkpoints.length
+    ? `  ·  Clean checkpoints ${game.checkpoints.filter(c => c.clean).length}/${game.checkpoints.length}`
+    : '';
+  const sws = game.switches.length ? `  ·  Switches ${game.switches.filter(sw => sw.active).length}/${game.switches.length}` : '';
+  drawCenteredText(`Drifts ${s.drifts}/${game.corners.length}${cps}${sws}`, 358, sub, small);
+  if (energyEnabled()) {
+    drawCenteredText(`Energy left ${game.energy}/${CFG.RESOURCE_CAP}  ·  Pattern hits ${s.patternHits}`, 380, COLORS.gold, small);
+  }
+  const hint = win ? 'ENTER: continue  ·  R: restart  ·  ESC: menu' : 'R / ENTER: retry  ·  L: levels  ·  ESC: menu';
+  drawCenteredText(hint, 412, 'rgba(244,247,255,0.55)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** Red tint and scanlines so a loss looks clearly different from a win. */
+function drawLoseTint() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(70,0,25,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  for (let y = (game.clock * 40) % 4; y < H; y += 4) ctx.fillRect(0, y, W, 1.5);
+  ctx.restore();
+}
+
+/** Warm golden glow behind a win. */
+function drawWinGlow() {
+  ctx.save();
+  const g = ctx.createRadialGradient(W / 2, H / 2 - 40, 40, W / 2, H / 2 - 40, 520);
+  g.addColorStop(0, 'rgba(255,201,74,0.22)');
+  g.addColorStop(1, 'rgba(5,7,26,0.6)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+}
+
+/** Canvas-drawn trophy for the final victory screen. */
+function drawTrophy(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.shadowColor = COLORS.gold;
+  ctx.shadowBlur = 24;
+  const g = ctx.createLinearGradient(-30, 0, 30, 0);
+  g.addColorStop(0, '#b8860b');
+  g.addColorStop(0.5, '#ffe08a');
+  g.addColorStop(1, '#b8860b');
+  ctx.fillStyle = g;
+  ctx.beginPath();                       // cup
+  ctx.moveTo(-28, -30);
+  ctx.lineTo(28, -30);
+  ctx.quadraticCurveTo(28, 8, 0, 14);
+  ctx.quadraticCurveTo(-28, 8, -28, -30);
+  ctx.fill();
+  ctx.lineWidth = 5;                     // handles
+  ctx.strokeStyle = '#e0b040';
+  ctx.beginPath(); ctx.arc(-30, -16, 10, Math.PI * 0.5, Math.PI * 1.5); ctx.stroke();
+  ctx.beginPath(); ctx.arc(30, -16, 10, -Math.PI * 0.5, Math.PI * 0.5); ctx.stroke();
+  ctx.fillRect(-5, 12, 10, 14);           // stem
+  ctx.fillRect(-18, 26, 36, 8);           // base
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = COLORS.deepNavy;
+  ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('★', 0, -12);
+  ctx.restore();
+}
+
+/** Final victory: shown after clearing the last level. */
+function drawFinalVictory() {
+  drawPanel(250, 70, 460, 445, COLORS.gold);
+  drawTrophy(W / 2, 128, 1 + 0.05 * game.beatFlash + 0.03 * Math.sin(game.clock * 4));
+  drawHeading('CHAMPION!', 192, COLORS.gold, 50);
+  drawCenteredText('ALL LEVELS CLEARED · NEON CIRCUIT CONQUERED', 230, COLORS.cyan, 'bold 15px "Trebuchet MS", "Segoe UI", sans-serif');
+  const sub = 'rgba(244,247,255,0.9)';
+  let total = 0;
+  LEVELS.forEach((lvl, i) => {
+    const r = game.results[i];
+    if (r) total += r.score;
+    const line = r
+      ? `Level ${lvl.id} · ${lvl.name}:  ${r.score} pts · ${formatTime(r.time)} · combo ${r.maxCombo}`
+      : `Level ${lvl.id} · ${lvl.name}:  not cleared this session`;
+    drawCenteredText(line, 266 + i * 24, r ? sub : 'rgba(244,247,255,0.45)', '14px "Trebuchet MS", "Segoe UI", sans-serif');
+  });
+  drawCenteredText(`TOTAL SCORE  ${total}`, 336, COLORS.gold, 'bold 26px "Trebuchet MS", "Segoe UI", sans-serif');
+  const s = game.stats;
+  drawCenteredText(`This run: PERFECT ${s.perfect} · GOOD ${s.good} · MISS ${s.miss} · energy left ${game.energy ?? '-'}`, 372, sub, '13px "Trebuchet MS", "Segoe UI", sans-serif');
+  drawCenteredText('ENTER: level select  ·  R: replay  ·  ESC: menu', 424, 'rgba(244,247,255,0.55)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** Level selection: one card per level with its rules and best score. */
+function drawLevelSelect() {
+  drawDim(0.72);
+  drawHeading('SELECT LEVEL', 80, COLORS.cyan, 44);
+  const best = loadBest();
+  const cards = [
+    { b: BUTTONS.find(b => b.id === 'card1'), lvl: LEVELS[0], lines: [
+      'Tutorial course with tips as you drive', '3 checkpoints · 3 corners · wide road', 'Forgiving timing: ±120 / ±240 ms'] },
+    { b: BUTTONS.find(b => b.id === 'card2'), lvl: LEVELS[1], lines: [
+      '100 energy: taps cost 2, drifts cost 5', '3 beat switches open 3 gates', 'Pattern zones · tight timing ±80 / ±160 ms'] }
+  ];
+  cards.forEach(({ b, lvl, lines }, i) => {
+    const sel = game.selectIndex === i;
+    const th = THEMES[lvl.theme];
+    const lift = sel ? -4 : 0;
+    ctx.save();
+    roundRectPath(ctx, b.x, b.y + lift, b.w, b.h, 16);
+    const g = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
+    g.addColorStop(0, th.bgTop);
+    g.addColorStop(1, 'rgba(5,7,26,0.95)');
+    ctx.fillStyle = g;
+    ctx.shadowColor = sel ? th.edge : 'transparent';
+    ctx.shadowBlur = sel ? 28 + 10 * game.beatFlash : 0;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = sel ? 3 : 1.5;
+    ctx.strokeStyle = sel ? th.edge : 'rgba(244,247,255,0.25)';
+    ctx.stroke();
+    // Mini road preview in the level's colours.
+    ctx.save();
+    roundRectPath(ctx, b.x + 16, b.y + lift + 16, b.w - 32, 92, 10);
+    ctx.clip();
+    ctx.fillStyle = th.bgBottom;
+    ctx.fillRect(b.x + 16, b.y + lift + 16, b.w - 32, 92);
+    for (let yy = 0; yy < 92; yy += 3) {
+      const cx = b.x + b.w / 2 + Math.sin((yy + game.clock * 120) * 0.03 + i) * 40;
+      const dd = yy + game.clock * 200;
+      ctx.fillStyle = th.road;
+      ctx.fillRect(cx - 50, b.y + lift + 16 + yy, 100, 3);
+      ctx.fillStyle = (Math.floor(dd / 12) & 1) ? th.rumbleA : th.rumbleB;
+      ctx.fillRect(cx - 56, b.y + lift + 16 + yy, 6, 3);
+      ctx.fillRect(cx + 50, b.y + lift + 16 + yy, 6, 3);
+    }
+    ctx.restore();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = th.accent;
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillText(`LEVEL ${lvl.id}  ·  ${th.name}`, b.x + 20, b.y + lift + 132);
+    ctx.fillStyle = COLORS.white;
+    ctx.font = 'italic 900 26px "Arial Black", Impact, sans-serif';
+    ctx.fillText(lvl.name, b.x + 20, b.y + lift + 162);
+    const st = lvl.settings;
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = COLORS.cyan;
+    ctx.fillText(`${st.BPM} BPM · ${st.TIME_LIMIT}s · ${st.TRACK_LENGTH / st.PX_PER_UNIT} units · ${st.COLLISION_LIMIT} hits`, b.x + 20, b.y + lift + 186);
+    ctx.font = '13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = 'rgba(244,247,255,0.85)';
+    lines.forEach((l, k) => ctx.fillText('• ' + l, b.x + 20, b.y + lift + 212 + k * 20));
+    const rec = best[String(lvl.id)];
+    ctx.font = 'bold 13px "Trebuchet MS", "Segoe UI", sans-serif';
+    ctx.fillStyle = rec ? COLORS.gold : 'rgba(244,247,255,0.4)';
+    ctx.fillText(rec ? `★ BEST ${rec.score} pts · ${formatTime(rec.time)}` : 'No best score yet', b.x + 20, b.y + lift + 292);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = sel ? th.edge : 'rgba(244,247,255,0.5)';
+    ctx.fillText(sel ? 'ENTER / CLICK ▶' : `PRESS ${lvl.id}`, b.x + b.w - 20, b.y + lift + 292);
+    ctx.restore();
+  });
+  drawCenteredText('← → choose · ENTER start · ESC back', 540, 'rgba(244,247,255,0.6)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
+}
+
+/** The current goal in one line, under the top bar (left). */
+function drawObjective() {
+  let text;
+  if (game.songTime < 0) text = 'Get ready: tap on the beat after GO';
+  else {
+    const sw = game.switches.find(s2 => !s2.active);
+    if (sw) text = `Open GATE ${sw.index}: ${sw.name} pad (${sw.side < 0 ? 'left' : 'right'}) on the beat`;
+    else if (game.checkpoints.some(c => !c.passed)) {
+      const done = game.checkpoints.filter(c => c.passed).length;
+      text = `Reach the finish · checkpoints ${done}/${game.checkpoints.length}`;
+    } else text = 'Cross the FINISH line!';
+    if (energyEnabled() && game.energy <= 20) text = `LOW ENERGY · ${text}`;
+  }
+  ctx.save();
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  const w = Math.min(316, ctx.measureText(text).width + 66);
+  roundRectPath(ctx, 10, 66, w, 24, 8);
+  ctx.fillStyle = 'rgba(5,7,26,0.78)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,229,255,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = COLORS.gold;
+  ctx.fillText('GOAL', 20, 78);
+  ctx.fillStyle = energyEnabled() && game.energy <= 20 ? COLORS.pink : COLORS.white;
+  let shown = text;
+  while (ctx.measureText(shown).width > w - 66 && shown.length > 4) shown = shown.slice(0, -2);
+  if (shown !== text) shown += '…';
+  ctx.fillText(shown, 58, 78);
+  ctx.restore();
+}
+
+/** 0..1 eased progress of the current screen's entrance animation. */
+function screenIntro() {
+  const k = clamp((game.clock - game.stateChangedAt) / 0.3, 0, 1);
+  return 1 - Math.pow(1 - k, 3);
+}
+
+/** Draw `fn` with a fade + scale-in entrance (overlay screens and their buttons). */
+function withIntro(fn) {
+  const e = screenIntro();
+  ctx.save();
+  ctx.globalAlpha = e;
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(0.92 + 0.08 * e, 0.92 + 0.08 * e);
+  ctx.translate(-W / 2, -H / 2);
+  fn();
+  ctx.restore();
+}
+
+/** Draw one full frame: world, then state-specific UI. */
+function render() {
+  game.hoverButton = buttonAt(mouse.x, mouse.y); // once per frame, not per button
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  if (game.shake > 0) {
+    const m = game.shake * 16;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  drawBackground();
+  drawScenery();
+  drawRoad();
+  drawCornerMarkers();
+  drawPatternZones();
+  drawSwitches();
+  drawCheckpoints();
+  drawGates();
+  drawTrackLine(0, 'START', COLORS.cyan);
+  drawTrackLine(CFG.TRACK_LENGTH, 'FINISH', COLORS.orange);
+  if (!isMenuState()) drawObstacles();
+  drawParticles('ground');
+  drawCar();
+  drawParticles('air');
+  drawSpeedLines();
+  ctx.restore();
+
+  if (game.state === STATE.PLAYING) {
+    drawBeatVignette();
+    drawFeedbackFx();
+  }
+  drawMessages();
+
+  const overlayButtons = () => visibleButtons().filter(b => !b.hud).forEach(drawButton);
+  switch (game.state) {
+    case STATE.TITLE:
+      withIntro(() => { drawTitleScreen(); overlayButtons(); });
+      break;
+    case STATE.LEVEL_SELECT:
+      withIntro(() => { drawLevelSelect(); overlayButtons(); });
+      break;
+    case STATE.PLAYING:
+      drawHUD();
+      drawObjective();
+      break;
+    case STATE.PAUSED:
+      drawHUD();
+      drawDim(0.55 * screenIntro());
+      withIntro(() => { drawPauseScreen(); overlayButtons(); });
+      break;
+    case STATE.WIN:
+      drawHUD();
+      drawWinGlow();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+    case STATE.LOSE:
+      drawHUD();
+      drawLoseTint();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+  }
+  visibleButtons().filter(b => b.hud).forEach(drawButton);
+
+  // Screen transition: a quick fade from dark whenever the state changes.
+  const fade = 1 - clamp((game.clock - game.stateChangedAt) / 0.25, 0, 1);
+  if (fade > 0 && game.state !== STATE.PAUSED && game.prevStateBefore !== STATE.PAUSED) {
+    ctx.fillStyle = `rgba(5,7,26,${0.7 * fade})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+
 
