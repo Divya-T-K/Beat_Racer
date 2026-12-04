@@ -4084,5 +4084,138 @@ function render() {
   }
 }
 
+// ---------------------------------------------------------------------
+// Input events
+// ---------------------------------------------------------------------
+/** One-shot key actions (start, pause, restart, menu, mute). */
+function handleKeyAction(code) {
+  if (game.state !== STATE.PAUSED) ensureAudio(); // key presses are user gestures
+  if (code === 'KeyN') { toggleMute(); return; }
+  switch (game.state) {
+    case STATE.TITLE:
+      if (code === 'Enter' || code === 'Space') openLevelSelect();
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      break;
+    case STATE.LEVEL_SELECT:
+      if (code === 'ArrowLeft' || code === 'KeyA') game.selectIndex = 0;
+      else if (code === 'ArrowRight' || code === 'KeyD') game.selectIndex = 1;
+      else if (code === 'Enter' || code === 'Space') startLevel(game.selectIndex);
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      else if (code === 'Escape' || code === 'Backspace') goToTitle();
+      break;
+    case STATE.PLAYING:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      break;
+    case STATE.PAUSED:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'KeyM') goToTitle();
+      break;
+    case STATE.WIN:
+    case STATE.LOSE:
+      if (code === 'Enter' && game.state === STATE.WIN && hasNextLevel()) continueToNextLevel();
+      else if (code === 'Enter' && game.state === STATE.WIN) openLevelSelect();
+      else if (code === 'Enter' || code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'Escape' || code === 'KeyM') goToTitle();
+      break;
+  }
+}
+
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (STEER_KEYS.has(e.code)) mouse.active = false; // keyboard takes over steering
+  if (e.repeat) return; // holding a key never re-triggers a beat action
+  // Rhythm actions are queued only if the race was already running.
+  if (ACCEL_KEYS.has(e.code)) queueAction('accel', e);
+  else if (e.code === 'Space') queueAction('drift', e);
+  handleKeyAction(e.code);
+});
+
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+});
+
+/** Convert a pointer event to logical 960x600 coordinates. */
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+
+function updateCursor() {
+  if (buttonAt(mouse.x, mouse.y)) canvas.style.cursor = 'pointer';
+  else canvas.style.cursor = game.state === STATE.PLAYING ? 'crosshair' : 'default';
+}
+
+canvas.addEventListener('pointermove', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  if (game.state === STATE.LEVEL_SELECT) {
+    const b = buttonAt(p.x, p.y);
+    if (b && b.id === 'card1') game.selectIndex = 0;
+    if (b && b.id === 'card2') game.selectIndex = 1;
+  }
+  if (game.state === STATE.PLAYING) mouse.active = true;
+  updateCursor();
+});
+
+canvas.addEventListener('pointerdown', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  const b = buttonAt(p.x, p.y);
+  if (b) {
+    b.pressedAt = game.clock;
+    if (game.state !== STATE.PAUSED) ensureAudio(); // a click is a user gesture
+    sfx('ui');
+    b.action();
+    updateCursor();
+    return;
+  }
+  if (game.state === STATE.PLAYING) {
+    mouse.active = true;
+    if (e.button === 2) {
+      mouse.drift = true;
+      queueAction('drift', e);
+    } else {
+      queueAction('accel', e); // left click / tap = one beat boost
+    }
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+
+canvas.addEventListener('pointerup', e => {
+  if (e.button === 2) mouse.drift = false;
+});
+
+canvas.addEventListener('pointercancel', () => {
+  mouse.drift = false;
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/** Auto-pause and release all inputs when the window loses focus. */
+function releaseInputsAndPause() {
+  keys.clear();
+  mouse.drift = false;
+  if (game.state === STATE.PLAYING) togglePause();
+}
+window.addEventListener('blur', releaseInputsAndPause);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseInputsAndPause();
+});
+
+// ---------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------
+let lastTime = performance.now();
+
+
 
 
