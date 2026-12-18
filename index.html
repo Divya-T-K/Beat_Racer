@@ -4083,3 +4083,60 @@ function render() {
     ctx.fillRect(0, 0, W, H);
   }
 }
+
+// ---------------------------------------------------------------------
+// Input events
+// ---------------------------------------------------------------------
+/** One-shot key actions (start, pause, restart, menu, mute). */
+function handleKeyAction(code) {
+  if (game.state !== STATE.PAUSED) ensureAudio(); // key presses are user gestures
+  if (code === 'KeyN') { toggleMute(); return; }
+  switch (game.state) {
+    case STATE.TITLE:
+      if (code === 'Enter' || code === 'Space') openLevelSelect();
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      break;
+    case STATE.LEVEL_SELECT:
+      if (code === 'ArrowLeft' || code === 'KeyA') game.selectIndex = 0;
+      else if (code === 'ArrowRight' || code === 'KeyD') game.selectIndex = 1;
+      else if (code === 'Enter' || code === 'Space') startLevel(game.selectIndex);
+      else if (code === 'Digit1') startLevel(0);
+      else if (code === 'Digit2') startLevel(1);
+      else if (code === 'Escape' || code === 'Backspace') goToTitle();
+      break;
+    case STATE.PLAYING:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      break;
+    case STATE.PAUSED:
+      if (code === 'KeyP' || code === 'Escape') togglePause();
+      else if (code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'KeyM') goToTitle();
+      break;
+    case STATE.WIN:
+    case STATE.LOSE:
+      if (code === 'Enter' && game.state === STATE.WIN && hasNextLevel()) continueToNextLevel();
+      else if (code === 'Enter' && game.state === STATE.WIN) openLevelSelect();
+      else if (code === 'Enter' || code === 'KeyR') restartRace();
+      else if (code === 'KeyL') openLevelSelect();
+      else if (code === 'Escape' || code === 'KeyM') goToTitle();
+      break;
+  }
+}
+
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (STEER_KEYS.has(e.code)) mouse.active = false; // keyboard takes over steering
+  if (e.repeat) return; // holding a key never re-triggers a beat action
+  // Rhythm actions are queued only if the race was already running.
+  if (ACCEL_KEYS.has(e.code)) queueAction('accel', e);
+  else if (e.code === 'Space') queueAction('drift', e);
+  handleKeyAction(e.code);
+});
+
+window.addEventListener('keyup', e => {
+  keys.delete(e.code);
+});
