@@ -3959,3 +3959,55 @@ function drawLevelSelect() {
   });
   drawCenteredText('← → choose · ENTER start · ESC back', 540, 'rgba(244,247,255,0.6)', '13px "Trebuchet MS", "Segoe UI", sans-serif');
 }
+
+/** The current goal in one line, under the top bar (left). */
+function drawObjective() {
+  let text;
+  if (game.songTime < 0) text = 'Get ready: tap on the beat after GO';
+  else {
+    const sw = game.switches.find(s2 => !s2.active);
+    if (sw) text = `Open GATE ${sw.index}: ${sw.name} pad (${sw.side < 0 ? 'left' : 'right'}) on the beat`;
+    else if (game.checkpoints.some(c => !c.passed)) {
+      const done = game.checkpoints.filter(c => c.passed).length;
+      text = `Reach the finish · checkpoints ${done}/${game.checkpoints.length}`;
+    } else text = 'Cross the FINISH line!';
+    if (energyEnabled() && game.energy <= 20) text = `LOW ENERGY · ${text}`;
+  }
+  ctx.save();
+  ctx.font = 'bold 12px "Trebuchet MS", "Segoe UI", sans-serif';
+  const w = Math.min(316, ctx.measureText(text).width + 66);
+  roundRectPath(ctx, 10, 66, w, 24, 8);
+  ctx.fillStyle = 'rgba(5,7,26,0.78)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,229,255,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = COLORS.gold;
+  ctx.fillText('GOAL', 20, 78);
+  ctx.fillStyle = energyEnabled() && game.energy <= 20 ? COLORS.pink : COLORS.white;
+  let shown = text;
+  while (ctx.measureText(shown).width > w - 66 && shown.length > 4) shown = shown.slice(0, -2);
+  if (shown !== text) shown += '…';
+  ctx.fillText(shown, 58, 78);
+  ctx.restore();
+}
+
+/** 0..1 eased progress of the current screen's entrance animation. */
+function screenIntro() {
+  const k = clamp((game.clock - game.stateChangedAt) / 0.3, 0, 1);
+  return 1 - Math.pow(1 - k, 3);
+}
+
+/** Draw `fn` with a fade + scale-in entrance (overlay screens and their buttons). */
+function withIntro(fn) {
+  const e = screenIntro();
+  ctx.save();
+  ctx.globalAlpha = e;
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(0.92 + 0.08 * e, 0.92 + 0.08 * e);
+  ctx.translate(-W / 2, -H / 2);
+  fn();
+  ctx.restore();
+}
