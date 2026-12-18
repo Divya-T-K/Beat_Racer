@@ -4011,3 +4011,75 @@ function withIntro(fn) {
   fn();
   ctx.restore();
 }
+
+/** Draw one full frame: world, then state-specific UI. */
+function render() {
+  game.hoverButton = buttonAt(mouse.x, mouse.y); // once per frame, not per button
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  if (game.shake > 0) {
+    const m = game.shake * 16;
+    ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+  }
+  drawBackground();
+  drawScenery();
+  drawRoad();
+  drawCornerMarkers();
+  drawPatternZones();
+  drawSwitches();
+  drawCheckpoints();
+  drawGates();
+  drawTrackLine(0, 'START', COLORS.cyan);
+  drawTrackLine(CFG.TRACK_LENGTH, 'FINISH', COLORS.orange);
+  if (!isMenuState()) drawObstacles();
+  drawParticles('ground');
+  drawCar();
+  drawParticles('air');
+  drawSpeedLines();
+  ctx.restore();
+
+  if (game.state === STATE.PLAYING) {
+    drawBeatVignette();
+    drawFeedbackFx();
+  }
+  drawMessages();
+
+  const overlayButtons = () => visibleButtons().filter(b => !b.hud).forEach(drawButton);
+  switch (game.state) {
+    case STATE.TITLE:
+      withIntro(() => { drawTitleScreen(); overlayButtons(); });
+      break;
+    case STATE.LEVEL_SELECT:
+      withIntro(() => { drawLevelSelect(); overlayButtons(); });
+      break;
+    case STATE.PLAYING:
+      drawHUD();
+      drawObjective();
+      break;
+    case STATE.PAUSED:
+      drawHUD();
+      drawDim(0.55 * screenIntro());
+      withIntro(() => { drawPauseScreen(); overlayButtons(); });
+      break;
+    case STATE.WIN:
+      drawHUD();
+      drawWinGlow();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+    case STATE.LOSE:
+      drawHUD();
+      drawLoseTint();
+      withIntro(() => { drawEndScreen(); overlayButtons(); });
+      break;
+  }
+  visibleButtons().filter(b => b.hud).forEach(drawButton);
+
+  // Screen transition: a quick fade from dark whenever the state changes.
+  const fade = 1 - clamp((game.clock - game.stateChangedAt) / 0.25, 0, 1);
+  if (fade > 0 && game.state !== STATE.PAUSED && game.prevStateBefore !== STATE.PAUSED) {
+    ctx.fillStyle = `rgba(5,7,26,${0.7 * fade})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
