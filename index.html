@@ -4140,3 +4140,62 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   keys.delete(e.code);
 });
+
+/** Convert a pointer event to logical 960x600 coordinates. */
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+
+function updateCursor() {
+  if (buttonAt(mouse.x, mouse.y)) canvas.style.cursor = 'pointer';
+  else canvas.style.cursor = game.state === STATE.PLAYING ? 'crosshair' : 'default';
+}
+
+canvas.addEventListener('pointermove', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  if (game.state === STATE.LEVEL_SELECT) {
+    const b = buttonAt(p.x, p.y);
+    if (b && b.id === 'card1') game.selectIndex = 0;
+    if (b && b.id === 'card2') game.selectIndex = 1;
+  }
+  if (game.state === STATE.PLAYING) mouse.active = true;
+  updateCursor();
+});
+
+canvas.addEventListener('pointerdown', e => {
+  const p = toLogical(e);
+  mouse.x = p.x;
+  mouse.y = p.y;
+  const b = buttonAt(p.x, p.y);
+  if (b) {
+    b.pressedAt = game.clock;
+    if (game.state !== STATE.PAUSED) ensureAudio(); // a click is a user gesture
+    sfx('ui');
+    b.action();
+    updateCursor();
+    return;
+  }
+  if (game.state === STATE.PLAYING) {
+    mouse.active = true;
+    if (e.button === 2) {
+      mouse.drift = true;
+      queueAction('drift', e);
+    } else {
+      queueAction('accel', e); // left click / tap = one beat boost
+    }
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+
+canvas.addEventListener('pointerup', e => {
+  if (e.button === 2) mouse.drift = false;
+});
+
+canvas.addEventListener('pointercancel', () => {
+  mouse.drift = false;
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
