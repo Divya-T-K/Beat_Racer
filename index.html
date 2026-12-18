@@ -4199,3 +4199,14 @@ canvas.addEventListener('pointercancel', () => {
 });
 
 canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/** Auto-pause and release all inputs when the window loses focus. */
+function releaseInputsAndPause() {
+  keys.clear();
+  mouse.drift = false;
+  if (game.state === STATE.PLAYING) togglePause();
+}
+window.addEventListener('blur', releaseInputsAndPause);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseInputsAndPause();
+});
